@@ -1,0 +1,15 @@
+name = "pizzorto-cesate-cron"
+main = "index.ts"
+compatibility_date = "2026-10-29"
+compatibility_flags = ["nodejs_compat"]
+
+[triggers]
+# Ogni giorno alle 04:00 UTC (05:00 CET / 06:00 CEST in Italia):
+# 1) Sincronizza il menu da pizzorto.it (/cesate/menu e /arese/menu attivi)
+# 2) Prepara il report aggregato mattutino per il laboratorio
+crons = ["0 4 * * *"]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "pizzorto-cesate-db"
+database_id = "249d03ef-6762-4a0e-b169-7eec573a9d15"

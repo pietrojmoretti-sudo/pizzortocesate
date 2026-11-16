@@ -1,0 +1,10 @@
+name = "pizzorto-point-cesate"
+compatibility_date = "2026-10-29"
+compatibility_flags = ["nodejs_compat"]
+pages_build_output_dir = "dist"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "pizzorto-cesate-db"
+database_id = "249d03ef-6762-4a0e-b169-7eec573a9d15"
+migrations_dir = "migrations"
