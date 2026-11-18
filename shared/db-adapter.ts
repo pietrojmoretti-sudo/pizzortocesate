@@ -65,6 +65,7 @@ export function createRestD1Client(config: {
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({ sql, params }),
+      signal: AbortSignal.timeout(15000),
     });
     const json = (await res.json()) as {
       success: boolean;

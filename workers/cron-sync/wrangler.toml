@@ -4,10 +4,10 @@ compatibility_date = "2026-10-29"
 compatibility_flags = ["nodejs_compat"]
 
 [triggers]
-# Ogni giorno alle 04:00 UTC (05:00 CET / 06:00 CEST in Italia):
-# 1) Sincronizza il menu da pizzorto.it (/cesate/menu e /arese/menu attivi)
-# 2) Prepara il report aggregato mattutino per il laboratorio
-crons = ["0 4 * * *"]
+# 04:00 UTC -> sync mattutina catalogo da pizzorto.it
+# 17:00 UTC & 18:00 UTC -> copertura legale/solare delle 19:00 Europe/Rome (CET/CEST)
+# per l'invio idempotente del consuntivo giornaliero al laboratorio (anche con 0 ordini)
+crons = ["0 4 * * *", "0 17 * * *", "0 18 * * *"]
 
 [[d1_databases]]
 binding = "DB"

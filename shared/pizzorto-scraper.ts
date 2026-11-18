@@ -1,12 +1,14 @@
-import type { MenuSource } from './types';
+import type { LocationId, MenuSource } from './types';
 
 export interface ScrapedMenuItem {
   id: string;
+  canonical_slug: string;
   name: string;
   category: string;
   description: string;
   price: number;
   source: MenuSource;
+  location_key: LocationId;
   source_url: string;
   image_url: string | null;
   sort_order: number;
@@ -108,6 +110,13 @@ interface BestSellerEntry {
   image?: string;
 }
 
+async function fetchWithTimeout(url: string, init: RequestInit = {}, timeoutMs = 7000): Promise<Response> {
+  return fetch(url, {
+    ...init,
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+}
+
 async function fetchBestSellerImageMap(): Promise<Map<string, string>> {
   const map = new Map<string, string>();
   const endpoints = [
@@ -117,8 +126,8 @@ async function fetchBestSellerImageMap(): Promise<Map<string, string>> {
   await Promise.all(
     endpoints.map(async (url) => {
       try {
-        const res = await fetch(url, {
-          headers: { 'User-Agent': 'PizzOrtoPointCesate-DailySync/1.0' },
+        const res = await fetchWithTimeout(url, {
+          headers: { 'User-Agent': 'PizzOrtoMultiPoint-DailySync/1.0' },
         });
         if (!res.ok) return;
         const rows = (await res.json()) as BestSellerEntry[];
@@ -139,12 +148,17 @@ async function fetchBestSellerImageMap(): Promise<Map<string, string>> {
 
 export function parsePizzortoMenuHtml(
   html: string,
-  source: 'pizzorto_cesate' | 'pizzorto_arese',
+  source: 'pizzorto_cesate' | 'pizzorto_arese' | 'pizzorto_garbagnate',
   sourceUrl: string
 ): ScrapedMenuItem[] {
-  const prefix = source === 'pizzorto_cesate' ? 'cesate' : 'arese';
+  const locationKey: LocationId =
+    source === 'pizzorto_cesate'
+      ? 'cesate'
+      : source === 'pizzorto_garbagnate'
+      ? 'garbagnate'
+      : 'arese';
   const items: ScrapedMenuItem[] = [];
-  const seenIds = new Set<string>();
+  const seenSlugs = new Set<string>();
   let orderCounter = 0;
 
   const sectionRegex = /<section[^>]*class="[^"]*listino__sezione[^"]*"[^>]*>([\s\S]*?)<\/section>/g;
@@ -175,17 +189,19 @@ export function parsePizzortoMenuHtml(
           if (price === null) continue;
           const label = text.replace(/€\s*\d+(?:[.,]\d{1,2})?/, '').trim();
           const fullName = label ? `${baseName} (${label})` : baseName;
-          const id = `${prefix}__${slugify(fullName)}`;
-          if (seenIds.has(id)) continue;
-          seenIds.add(id);
+          const cSlug = slugify(fullName);
+          if (seenSlugs.has(cSlug)) continue;
+          seenSlugs.add(cSlug);
           orderCounter += 1;
           items.push({
-            id,
+            id: `${locationKey}__${cSlug}`,
+            canonical_slug: cSlug,
             name: fullName,
             category,
             description,
             price,
             source,
+            location_key: locationKey,
             source_url: sourceUrl,
             image_url: null,
             sort_order: orderCounter,
@@ -198,17 +214,19 @@ export function parsePizzortoMenuHtml(
       const price = singlePriceMatch ? parseEuroPrice(decodeHtml(singlePriceMatch[1])) : null;
       if (price === null) continue;
 
-      const id = `${prefix}__${slugify(baseName)}`;
-      if (seenIds.has(id)) continue;
-      seenIds.add(id);
+      const cSlug = slugify(baseName);
+      if (seenSlugs.has(cSlug)) continue;
+      seenSlugs.add(cSlug);
       orderCounter += 1;
       items.push({
-        id,
+        id: `${locationKey}__${cSlug}`,
+        canonical_slug: cSlug,
         name: baseName,
         category,
         description,
         price,
         source,
+        location_key: locationKey,
         source_url: sourceUrl,
         image_url: null,
         sort_order: orderCounter,
@@ -220,15 +238,15 @@ export function parsePizzortoMenuHtml(
 }
 
 async function fetchCrastoMenu(
-  tenant: 'pizzorto-cesate' | 'pizzorto',
-  source: 'pizzorto_cesate' | 'pizzorto_arese',
+  tenant: 'pizzorto-cesate' | 'pizzorto-garbagnate' | 'pizzorto',
+  source: 'pizzorto_cesate' | 'pizzorto_arese' | 'pizzorto_garbagnate',
   sourceUrl: string,
   extraImagesBySlug: Map<string, string>
 ): Promise<ScrapedMenuItem[]> {
   const apiUrl = `https://api.crasto.it/wp-json/miobrand/v1/menu?tenant=${tenant}`;
-  const res = await fetch(apiUrl, {
+  const res = await fetchWithTimeout(apiUrl, {
     headers: {
-      'User-Agent': 'PizzOrtoPointCesate-DailySync/1.0',
+      'User-Agent': 'PizzOrtoMultiPoint-DailySync/1.0',
       Accept: 'application/json',
     },
   });
@@ -241,15 +259,20 @@ async function fetchCrastoMenu(
     throw new Error(`Nessuna categoria restituita da Crasto per ${tenant}`);
   }
 
-  const prefix = source === 'pizzorto_cesate' ? 'cesate' : 'arese';
+  const locationKey: LocationId =
+    source === 'pizzorto_cesate'
+      ? 'cesate'
+      : source === 'pizzorto_garbagnate'
+      ? 'garbagnate'
+      : 'arese';
   const items: ScrapedMenuItem[] = [];
-  const seenIds = new Set<string>();
+  const seenSlugs = new Set<string>();
   let orderCounter = 0;
 
   for (const cat of categories) {
     const categoryName = decodeHtml(cat.name || 'Menu');
     for (const rawItem of cat.items || []) {
-      if (rawItem.available === false) continue; // prodotti segnati non disponibili su pizzorto.it
+      if (rawItem.available === false) continue;
       const baseName = decodeHtml(rawItem.name || '');
       if (!baseName) continue;
 
@@ -271,17 +294,19 @@ async function fetchCrastoMenu(
         for (const opt of options) {
           const label = decodeHtml(opt.name || '');
           const fullName = label ? `${baseName} (${label})` : baseName;
-          const id = `${prefix}__${slugify(fullName)}`;
-          if (seenIds.has(id)) continue;
-          seenIds.add(id);
+          const cSlug = slugify(fullName);
+          if (seenSlugs.has(cSlug)) continue;
+          seenSlugs.add(cSlug);
           orderCounter += 1;
           items.push({
-            id,
+            id: `${locationKey}__${cSlug}`,
+            canonical_slug: cSlug,
             name: fullName,
             category: categoryName,
             description,
             price: Math.round((Number(opt.price || 0) / 100) * 100) / 100,
             source,
+            location_key: locationKey,
             source_url: sourceUrl,
             image_url: imageUrl,
             sort_order: orderCounter,
@@ -289,17 +314,19 @@ async function fetchCrastoMenu(
         }
       } else {
         const priceCents = Array.isArray(options) && options.length === 1 ? options[0].price : rawItem.price;
-        const id = `${prefix}__${slugify(baseName)}`;
-        if (seenIds.has(id)) continue;
-        seenIds.add(id);
+        const cSlug = slugify(baseName);
+        if (seenSlugs.has(cSlug)) continue;
+        seenSlugs.add(cSlug);
         orderCounter += 1;
         items.push({
-          id,
+          id: `${locationKey}__${cSlug}`,
+          canonical_slug: cSlug,
           name: baseName,
           category: categoryName,
           description,
           price: Math.round((Number(priceCents || 0) / 100) * 100) / 100,
           source,
+          location_key: locationKey,
           source_url: sourceUrl,
           image_url: imageUrl,
           sort_order: orderCounter,
@@ -312,36 +339,48 @@ async function fetchCrastoMenu(
 }
 
 export async function fetchPizzortoSource(
-  source: 'pizzorto_cesate' | 'pizzorto_arese',
+  source: 'pizzorto_cesate' | 'pizzorto_arese' | 'pizzorto_garbagnate',
   sharedImagesBySlug?: Map<string, string>
-): Promise<{ items: ScrapedMenuItem[]; sourceUrl: string }> {
+): Promise<{ items: ScrapedMenuItem[]; sourceUrl: string; notPublishedYet?: boolean }> {
   const sourceUrl =
     source === 'pizzorto_cesate'
       ? 'https://pizzorto.it/cesate/menu'
+      : source === 'pizzorto_garbagnate'
+      ? 'https://pizzorto.it/garbagnate/menu'
       : 'https://pizzorto.it/arese/menu';
 
-  const tenant = source === 'pizzorto_cesate' ? 'pizzorto-cesate' : 'pizzorto';
+  const tenant =
+    source === 'pizzorto_cesate'
+      ? 'pizzorto-cesate'
+      : source === 'pizzorto_garbagnate'
+      ? 'pizzorto-garbagnate'
+      : 'pizzorto';
   const imageMap = sharedImagesBySlug ?? (await fetchBestSellerImageMap());
 
-  // Primary: fetch structured Crasto JSON API (includes photos + variants + live availability)
+  // Primary: structured Crasto JSON API
   try {
     const items = await fetchCrastoMenu(tenant, source, sourceUrl, imageMap);
     if (items.length > 0) {
       return { items, sourceUrl };
     }
   } catch (err) {
-    console.warn(`Crasto API fallback to HTML for ${source}:`, err);
+    if (source !== 'pizzorto_garbagnate') {
+      console.warn(`Crasto API fallback to HTML for ${source}:`, err);
+    }
   }
 
   // Fallback: static HTML listino on pizzorto.it
-  const response = await fetch(sourceUrl, {
+  const response = await fetchWithTimeout(sourceUrl, {
     headers: {
-      'User-Agent': 'PizzOrtoPointCesate-DailySync/1.0 (+https://pizzorto.it)',
+      'User-Agent': 'PizzOrtoMultiPoint-DailySync/1.0 (+https://pizzorto.it)',
       Accept: 'text/html,application/xhtml+xml',
     },
   });
 
   if (!response.ok) {
+    if (source === 'pizzorto_garbagnate' && (response.status === 404 || response.status === 410)) {
+      return { items: [], sourceUrl, notPublishedYet: true };
+    }
     throw new Error(`Impossibile scaricare ${sourceUrl} (HTTP ${response.status})`);
   }
 
@@ -352,6 +391,9 @@ export async function fetchPizzortoSource(
   }));
 
   if (items.length === 0) {
+    if (source === 'pizzorto_garbagnate') {
+      return { items: [], sourceUrl, notPublishedYet: true };
+    }
     throw new Error(`Nessun prodotto rilevato nel listino di ${sourceUrl}`);
   }
 
@@ -360,9 +402,8 @@ export async function fetchPizzortoSource(
 
 export async function buildSharedImageMap(): Promise<Map<string, string>> {
   const map = await fetchBestSellerImageMap();
-  // Also pre-collect images from Arese tenant so shared dishes on Cesate (e.g. Arancini, Crocchette, Frittatine, Corn dog) get real supplier photos too
   try {
-    const res = await fetch('https://api.crasto.it/wp-json/miobrand/v1/menu?tenant=pizzorto');
+    const res = await fetchWithTimeout('https://api.crasto.it/wp-json/miobrand/v1/menu?tenant=pizzorto');
     if (res.ok) {
       const payload = (await res.json()) as CrastoMenuResponse;
       for (const cat of payload.data?.categories || []) {
@@ -372,6 +413,9 @@ export async function buildSharedImageMap(): Promise<Map<string, string>> {
           if (item.name) map.set(slugify(item.name), img);
           if (item.slug) map.set(slugify(item.slug), img);
         }
+      }
+      if (map.has('crocchette-di-patata') && !map.has('crocchette-di-patate')) {
+        map.set('crocchette-di-patate', map.get('crocchette-di-patata')!);
       }
     }
   } catch {

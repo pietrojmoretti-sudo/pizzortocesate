@@ -1,21 +1,49 @@
-import React, { useState } from 'react';
-import { PackageCheck, RotateCcw, Search, User } from 'lucide-react';
-import type { CustomerRow, OrderRow, OrderStatus } from '../../shared/types';
+import React, { useEffect, useState } from 'react';
+import {
+  AlertTriangle,
+  ExternalLink,
+  MapPin,
+  PackageCheck,
+  RotateCcw,
+  Search,
+  User,
+} from 'lucide-react';
+import type {
+  CustomerRow,
+  LocationId,
+  OrderRow,
+  OrderStatus,
+  PaymentCapabilities,
+  PaymentProvider,
+} from '../../shared/types';
 import { api, formatEuro } from '../lib/api';
 
 interface OrdersLookupViewProps {
   recentLocalOrders: OrderRow[];
   loggedCustomer: CustomerRow | null;
   customerOrders: OrderRow[];
+  paymentCapabilities: PaymentCapabilities | null;
+  initialOrderCode?: string | null;
   onCustomerAuthenticated: (customer: CustomerRow, orders: OrderRow[]) => void;
   onCustomerLogout: () => void;
-  onReorderItems: (items: Array<{ menu_item_id: string; quantity: number }>) => void;
+  onOrderUpdated?: (order: OrderRow) => void;
+  onReorderItems: (
+    locationId: LocationId,
+    items: Array<{ menu_item_id: string; quantity: number }>
+  ) => void;
 }
+
+const PROVIDER_LABELS: Record<PaymentProvider, string> = {
+  stripe: 'Carta / Apple Pay (Stripe)',
+  revolut: 'Revolut Business',
+  satispay: 'Satispay',
+  demo: 'Checkout Demo (Locale)',
+};
 
 const STATUS_LABELS: Record<OrderStatus, { label: string; colorClass: string }> = {
   pending: { label: 'Prenotato · In attesa di invio al laboratorio', colorClass: 'text-[#525866]' },
   sent_to_lab: { label: 'In preparazione presso il laboratorio', colorClass: 'text-amber-700' },
-  ready_for_pickup: { label: 'Pronto per il ritiro al Point Cesate', colorClass: 'text-emerald-700' },
+  ready_for_pickup: { label: 'Pronto per il ritiro al Point', colorClass: 'text-emerald-700' },
   picked_up: { label: 'Ritirato', colorClass: 'text-[#525866]' },
   cancelled: { label: 'Annullato', colorClass: 'text-[#991B1B]' },
 };
@@ -24,14 +52,24 @@ export const OrdersLookupView: React.FC<OrdersLookupViewProps> = ({
   recentLocalOrders,
   loggedCustomer,
   customerOrders,
+  paymentCapabilities,
+  initialOrderCode,
   onCustomerAuthenticated,
   onCustomerLogout,
+  onOrderUpdated,
   onReorderItems,
 }) => {
-  const [orderCode, setOrderCode] = useState('');
+  const [orderCode, setOrderCode] = useState(initialOrderCode || '');
   const [lookedUpOrder, setLookedUpOrder] = useState<OrderRow | null>(null);
   const [lookupError, setLookupError] = useState<string | null>(null);
   const [loadingLookup, setLoadingLookup] = useState(false);
+
+  const [selectedProvidersByOrder, setSelectedProvidersByOrder] = useState<
+    Record<string, PaymentProvider>
+  >({});
+  const [actionBusyOrderId, setActionBusyOrderId] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [actionSuccess, setActionSuccess] = useState<string | null>(null);
 
   const [authTab, setAuthTab] = useState<'login' | 'register'>('login');
   const [identifier, setIdentifier] = useState('');
@@ -42,6 +80,21 @@ export const OrdersLookupView: React.FC<OrdersLookupViewProps> = ({
   const [regMarketing, setRegMarketing] = useState(true);
   const [authError, setAuthError] = useState<string | null>(null);
   const [authLoading, setAuthLoading] = useState(false);
+
+  const activeProviders = paymentCapabilities?.active_providers ?? [];
+
+  useEffect(() => {
+    if (!initialOrderCode || !initialOrderCode.trim()) return;
+    const normalized = initialOrderCode.trim().toUpperCase();
+    setOrderCode(normalized);
+    setLookupError(null);
+    setLoadingLookup(true);
+    api
+      .lookupOrder(normalized)
+      .then((res) => setLookedUpOrder(res.order))
+      .catch((err) => setLookupError(err instanceof Error ? err.message : 'Ordine non trovato'))
+      .finally(() => setLoadingLookup(false));
+  }, [initialOrderCode]);
 
   const handleLookup = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -56,6 +109,51 @@ export const OrdersLookupView: React.FC<OrdersLookupViewProps> = ({
       setLookupError(err instanceof Error ? err.message : 'Ordine non trovato');
     } finally {
       setLoadingLookup(false);
+    }
+  };
+
+  const handleRetryOnline = async (order: OrderRow) => {
+    if (activeProviders.length === 0) return;
+    const chosen =
+      selectedProvidersByOrder[order.id] && activeProviders.includes(selectedProvidersByOrder[order.id])
+        ? selectedProvidersByOrder[order.id]
+        : activeProviders[0];
+    setActionError(null);
+    setActionSuccess(null);
+    setActionBusyOrderId(order.id);
+    try {
+      const checkout = await api.createCheckout({
+        order_code: order.order_code,
+        provider: chosen,
+      });
+      if (lookedUpOrder?.id === checkout.order.id) {
+        setLookedUpOrder(checkout.order);
+      }
+      onOrderUpdated?.(checkout.order);
+      window.location.assign(checkout.checkout_url);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Errore avvio pagamento online');
+      setActionBusyOrderId(null);
+    }
+  };
+
+  const handleSwitchToPickup = async (order: OrderRow) => {
+    setActionError(null);
+    setActionSuccess(null);
+    setActionBusyOrderId(order.id);
+    try {
+      const res = await api.switchToPickup(order.order_code);
+      if (lookedUpOrder?.id === res.order.id) {
+        setLookedUpOrder(res.order);
+      }
+      onOrderUpdated?.(res.order);
+      setActionSuccess(
+        `Ordine ${res.order.order_code} passato a pagamento al ritiro e ammesso in produzione.`
+      );
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Errore cambio modalità pagamento');
+    } finally {
+      setActionBusyOrderId(null);
     }
   };
 
@@ -87,34 +185,131 @@ export const OrdersLookupView: React.FC<OrdersLookupViewProps> = ({
 
   const renderOrderCard = (order: OrderRow) => {
     const statusMeta = STATUS_LABELS[order.status] ?? STATUS_LABELS.pending;
+    const locId: LocationId = order.location_id || 'cesate';
+    const isAwaitingOnline =
+      order.status !== 'cancelled' &&
+      (order.payment_status === 'awaiting_payment' || order.payment_status === 'pending_phase2');
+    const selectedProvider =
+      selectedProvidersByOrder[order.id] && activeProviders.includes(selectedProvidersByOrder[order.id])
+        ? selectedProvidersByOrder[order.id]
+        : activeProviders[0];
+    const isBusy = actionBusyOrderId === order.id;
+
     return (
       <div key={order.id} className="rounded-xl border border-[#E4E5E7] bg-white p-5 space-y-4">
         <div className="flex flex-wrap items-start justify-between gap-3 border-b border-[#E4E5E7] pb-3">
           <div>
-            <div className="flex items-center gap-2 text-xs text-[#525866]">
-              <span className="font-mono font-semibold text-[#141619] tabular-nums">{order.order_code}</span>
+            <div className="flex flex-wrap items-center gap-2 text-xs text-[#525866]">
+              <span className="font-mono font-semibold text-[#141619] tabular-nums">
+                {order.order_code}
+              </span>
+              <span aria-hidden="true">·</span>
+              <span className="inline-flex items-center gap-1 font-medium text-[#141619]">
+                <MapPin className="h-3 w-3 text-[#991B1B]" />
+                {order.location_name || locId}
+              </span>
               <span aria-hidden="true">·</span>
               <span className="tabular-nums">Ritiro {order.pickup_date}</span>
               <span aria-hidden="true">·</span>
               <span>{order.pickup_slot}</span>
             </div>
-            <p className={`mt-1 text-sm font-semibold ${statusMeta.colorClass}`}>{statusMeta.label}</p>
+            <p className={`mt-1 text-sm font-semibold ${statusMeta.colorClass}`}>
+              {isAwaitingOnline
+                ? 'In attesa di pagamento online · Non ancora in produzione'
+                : statusMeta.label}
+            </p>
+            {order.location_address && (
+              <p className="mt-0.5 text-xs text-[#525866]">{order.location_address}</p>
+            )}
           </div>
           <div className="text-right">
             <span className="block font-mono text-base font-semibold text-[#141619] tabular-nums">
               {formatEuro(order.total_amount)}
             </span>
-            <span className="text-xs text-[#525866]">{order.customer_name}</span>
+            <span className="block text-xs text-[#525866]">{order.customer_name}</span>
+            <span
+              className={`block text-[11px] font-medium ${
+                order.payment_status === 'paid'
+                  ? 'text-emerald-700'
+                  : isAwaitingOnline
+                  ? 'text-amber-700'
+                  : 'text-[#525866]'
+              }`}
+            >
+              {order.payment_status === 'paid'
+                ? `Pagato online (${order.payment_provider || 'online'})`
+                : isAwaitingOnline
+                ? 'In attesa di pagamento online'
+                : 'Pagamento al ritiro'}
+            </span>
           </div>
         </div>
+
+        {isAwaitingOnline && (
+          <div className="rounded-lg border border-amber-200 bg-amber-50/80 p-3.5 space-y-3">
+            <div className="flex items-start gap-2 text-xs text-amber-950">
+              <AlertTriangle className="h-4 w-4 text-amber-700 shrink-0 mt-0.5" />
+              <span>
+                Ordine salvato ma non ancora inviato in produzione al laboratorio.
+                {order.payment_required === 0
+                  ? ' Puoi riprovare il pagamento online oppure passare al pagamento al ritiro al Point.'
+                  : ' Completa il pagamento online per confermare la preparazione.'}
+              </span>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              {activeProviders.length > 0 && (
+                <>
+                  <select
+                    value={selectedProvider}
+                    onChange={(e) =>
+                      setSelectedProvidersByOrder((prev) => ({
+                        ...prev,
+                        [order.id]: e.target.value as PaymentProvider,
+                      }))
+                    }
+                    className="rounded-lg border border-amber-200 bg-white px-2.5 py-1.5 text-xs text-[#141619]"
+                  >
+                    {activeProviders.map((p) => (
+                      <option key={p} value={p}>
+                        {PROVIDER_LABELS[p]}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    disabled={isBusy}
+                    onClick={() => handleRetryOnline(order)}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#991B1B] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#7F1D1D] disabled:opacity-50"
+                  >
+                    <ExternalLink className="h-3.5 w-3.5" />
+                    {isBusy ? 'Apertura...' : 'Riprova pagamento online'}
+                  </button>
+                </>
+              )}
+              {order.payment_required === 0 && (
+                <button
+                  type="button"
+                  disabled={isBusy}
+                  onClick={() => handleSwitchToPickup(order)}
+                  className="rounded-lg border border-amber-300 bg-white px-3 py-1.5 text-xs font-semibold text-amber-950 hover:bg-amber-100/60 disabled:opacity-50"
+                >
+                  Passa a pagamento al ritiro
+                </button>
+              )}
+            </div>
+          </div>
+        )}
 
         <div className="space-y-1.5">
           {order.items?.map((item) => (
             <div key={item.id} className="flex justify-between text-xs text-[#141619]">
               <span>
-                <span className="font-mono font-semibold tabular-nums">{item.quantity}×</span> {item.item_name}
+                <span className="font-mono font-semibold tabular-nums">{item.quantity}×</span>{' '}
+                {item.item_name}
               </span>
-              <span className="font-mono text-[#525866] tabular-nums">{formatEuro(item.line_total)}</span>
+              <span className="font-mono text-[#525866] tabular-nums">
+                {formatEuro(item.line_total)}
+              </span>
             </div>
           ))}
         </div>
@@ -125,6 +320,7 @@ export const OrdersLookupView: React.FC<OrdersLookupViewProps> = ({
               type="button"
               onClick={() =>
                 onReorderItems(
+                  locId,
                   order.items!.map((i) => ({ menu_item_id: i.menu_item_id, quantity: i.quantity }))
                 )
               }
@@ -142,11 +338,22 @@ export const OrdersLookupView: React.FC<OrdersLookupViewProps> = ({
   return (
     <div className="mx-auto max-w-6xl px-4 sm:px-6 lg:px-8 py-10 space-y-10">
       <div>
-        <p className="text-xs font-medium text-[#525866]">Area Clienti · Point Cesate</p>
+        <p className="text-xs font-medium text-[#525866]">Area Clienti · Sedi Pizz&apos;Orto</p>
         <h1 className="mt-1 font-display text-3xl font-semibold text-[#141619]">
           Verifica il tuo ordine e storico ritiri
         </h1>
       </div>
+
+      {actionError && (
+        <div className="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-xs text-red-800">
+          {actionError}
+        </div>
+      )}
+      {actionSuccess && (
+        <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-3 text-xs text-emerald-900">
+          {actionSuccess}
+        </div>
+      )}
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-8 items-start">
         {/* Left: Guest Order Code Lookup */}
@@ -158,7 +365,10 @@ export const OrdersLookupView: React.FC<OrdersLookupViewProps> = ({
             </h2>
           </div>
           <p className="text-sm text-[#525866]">
-            Hai ordinato in modalità Guest o senza lasciare email/telefono? Inserisci il tuo codice ordine (es. <span className="font-mono text-[#141619]">PZ-1042</span>) per verificare quando è pronto al Point.
+            Hai ordinato in modalità Guest? Inserisci il codice ordine (es.{' '}
+            <span className="font-mono text-[#141619]">CS-1042</span>,{' '}
+            <span className="font-mono text-[#141619]">GB-1042</span> o{' '}
+            <span className="font-mono text-[#141619]">AR-1042</span>) per verificare lo stato e la sede di ritiro.
           </p>
 
           <form onSubmit={handleLookup} className="flex gap-2">
@@ -166,7 +376,7 @@ export const OrdersLookupView: React.FC<OrdersLookupViewProps> = ({
               type="text"
               value={orderCode}
               onChange={(e) => setOrderCode(e.target.value)}
-              placeholder="Es. PZ-1234"
+              placeholder="Es. CS-1234"
               className="flex-1 rounded-lg border border-[#E4E5E7] bg-white px-3.5 py-2.5 font-mono text-sm uppercase text-[#141619] focus:border-[#991B1B] focus:outline-none"
             />
             <button
@@ -261,7 +471,9 @@ export const OrdersLookupView: React.FC<OrdersLookupViewProps> = ({
                 {authTab === 'login' ? (
                   <>
                     <div>
-                      <label className="mb-1 block text-xs font-medium text-[#141619]">Email o Telefono</label>
+                      <label className="mb-1 block text-xs font-medium text-[#141619]">
+                        Email o Telefono
+                      </label>
                       <input
                         type="text"
                         required
