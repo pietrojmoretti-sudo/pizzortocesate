@@ -1,6 +1,6 @@
 # Testbook Completo — Pizz'Orto Multi-Point (Fase 1: Multi-Sede)
 
-**Versione:** Fase 1 (18 novembre 2026)  
+**Versione:** Fase 1 (18 novembre 2026 — **Nota aggiornamento 20/11/2026**: autenticazione `SHA-256` clienti e header `x-admin-pin` sono stati sostituiti da **PBKDF2 `100_000` + cookie `HttpOnly` HMAC** in `TESTBOOK_SICUREZZA_HARDENING.md`; catalogo live aggiornato a `189` articoli)  
 **Ambienti coperti:**
 - Suite automatica isolata SQLite (`domain-service.ts` + migrazioni `0001` & `0002`) — **Superata al 100%**
 - Verifiche live read-only su D1 remoto condiviso (`http://localhost:3000`) — **Superate al 100%**

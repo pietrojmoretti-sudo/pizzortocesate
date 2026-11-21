@@ -26,14 +26,15 @@ import type {
   StoreHoursRow,
 } from '../shared/types';
 import { AdminPanel } from './components/AdminPanel';
-import { CartDrawer, type CartEntry } from './components/CartDrawer';
+import { CartDrawer, type BottegaCartEntry, type CartEntry } from './components/CartDrawer';
 import { OrdersLookupView } from './components/OrdersLookupView';
 import { api, formatEuro } from './lib/api';
 
-type ActiveView = 'storefront' | 'orders' | 'admin';
+type ActiveView = 'storefront' | 'bottega' | 'orders' | 'admin';
 type SourceFilter = 'all' | 'pane' | 'gastro' | 'pizze';
 
 const HERO_IMG = '/src/assets/images/hero_forno_cesate_1794832624195.jpg';
+const BOTTEGA_HERO_IMG = '/src/assets/images/bottega_tipica_hero_1795176267179.jpg';
 const BREAD_IMG = '/src/assets/images/category_pane_speciale_1794832624097.jpg';
 const PIZZA_IMG = '/src/assets/images/category_pizze_tegamino_1794832624973.jpg';
 const GASTRO_IMG = '/src/assets/images/category_gastronomia_fritti_1794832624296.jpg';
@@ -54,6 +55,13 @@ function parseRouteState(): { view: ActiveView; locationId: LocationId | null } 
 
   if (path === '/admin') return { view: 'admin', locationId: null };
   if (path === '/ordini') return { view: 'orders', locationId: null };
+  if (path === '/bottega') {
+    const loc =
+      queryPoint === 'cesate' || queryPoint === 'garbagnate' || queryPoint === 'arese'
+        ? queryPoint
+        : null;
+    return { view: 'bottega', locationId: loc };
+  }
   if (path === '/cesate' || queryPoint === 'cesate') {
     return { view: 'storefront', locationId: 'cesate' };
   }
@@ -81,6 +89,7 @@ function getProductImage(item: MenuItem): string {
 function isItemVisibleInLocation(item: MenuItem, locId: LocationId | null): boolean {
   if (!locId) return true;
   if (item.owner_location_id && item.owner_location_id !== locId) return false;
+  if (item.enabled_locations && !item.enabled_locations.includes(locId)) return false;
   return true;
 }
 
@@ -90,15 +99,13 @@ function isItemOrderableAt(item: MenuItem, locId: LocationId | null): boolean {
     return (item.enabled_locations?.length ?? 1) > 0;
   }
   if (item.owner_location_id && item.owner_location_id !== locId) return false;
+  if (item.enabled_locations) return item.enabled_locations.includes(locId);
   const cfg = item.location_configs?.[locId];
   return cfg ? cfg.is_enabled : true;
 }
 
-function getEffectivePriceForLocation(item: MenuItem, locId: LocationId | null): number {
-  const base = item.official_price ?? item.price;
-  if (!locId) return base;
-  const cfg = item.location_configs?.[locId];
-  return cfg?.custom_price ?? base;
+function getEffectivePriceForLocation(item: MenuItem, _locId: LocationId | null): number {
+  return item.price;
 }
 
 function matchesSourceFilter(item: MenuItem, filter: SourceFilter): boolean {
@@ -168,6 +175,7 @@ export default function App() {
     Record<LocationId, AvailabilityResponse> | null
   >(null);
   const [menu, setMenu] = useState<MenuItem[]>([]);
+  const [bottegaMenu, setBottegaMenu] = useState<MenuItem[]>([]);
   const [hoursByLocation, setHoursByLocation] = useState<Record<LocationId, StoreHoursRow[]> | null>(
     null
   );
@@ -180,11 +188,31 @@ export default function App() {
   const [categoryFilter, setCategoryFilter] = useState<string>('all');
   const [showInactive, setShowInactive] = useState(false);
 
+  // Bottega storefront state (isolated from Forno)
+  const [bottegaSearch, setBottegaSearch] = useState('');
+  const [bottegaCategory, setBottegaCategory] = useState<string>('all');
+  const [bottegaHubPreview, setBottegaHubPreview] = useState<LocationId | 'all'>(
+    initialRoute.locationId ?? 'all'
+  );
+  const [selectedVariantByItem, setSelectedVariantByItem] = useState<Record<string, string>>({});
+
   const [cart, setCart] = useState<CartEntry[]>([]);
+  const [bottegaCart, setBottegaCart] = useState<BottegaCartEntry[]>(() => {
+    try {
+      const saved = localStorage.getItem('pizzorto_bottega_cart');
+      return saved ? (JSON.parse(saved) as BottegaCartEntry[]) : [];
+    } catch {
+      return [];
+    }
+  });
+  const [cartChannel, setCartChannel] = useState<'forno' | 'bottega'>(
+    initialRoute.view === 'bottega' ? 'bottega' : 'forno'
+  );
   const [cartOpen, setCartOpen] = useState(false);
   const [cartAdjustmentNotice, setCartAdjustmentNotice] = useState<string | null>(null);
 
   const [initialLookupCode, setInitialLookupCode] = useState<string | null>(null);
+  const [initialLookupToken, setInitialLookupToken] = useState<string | null>(null);
   const [verifiedReceiptOrder, setVerifiedReceiptOrder] = useState<OrderRow | null>(null);
   const [paymentBanner, setPaymentBanner] = useState<{
     type: 'success' | 'cancel' | 'error';
@@ -194,6 +222,7 @@ export default function App() {
   const [demoModal, setDemoModal] = useState<{
     orderCode: string;
     sessionId: string;
+    orderToken?: string;
     busy: boolean;
     error: string | null;
   } | null>(null);
@@ -243,6 +272,7 @@ export default function App() {
       setLocations(data.locations);
       setAvailabilityByLocation(data.availability_by_location);
       setMenu(data.menu);
+      setBottegaMenu(data.bottega_menu || []);
       setHoursByLocation(data.hours_by_location);
       setOverridesByLocation(data.overrides_by_location);
     } catch (err) {
@@ -253,7 +283,24 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    try {
+      localStorage.setItem('pizzorto_bottega_cart', JSON.stringify(bottegaCart));
+    } catch {
+      // ignore storage quota
+    }
+  }, [bottegaCart]);
+
+  useEffect(() => {
     loadBootstrap();
+    api
+      .getCustomerSession()
+      .then((res) => {
+        if (res.authenticated && res.customer) {
+          setLoggedCustomer(res.customer);
+          setCustomerOrders(res.orders || []);
+        }
+      })
+      .catch(() => {});
   }, [loadBootstrap]);
 
   useEffect(() => {
@@ -263,9 +310,11 @@ export default function App() {
     const codeParam = params.get('code');
     const providerParam = params.get('provider') as PaymentProvider | null;
     const sessionParam = params.get('session_id');
+    const tokenParam = params.get('token');
 
     if (codeParam && !paymentParam) {
       setInitialLookupCode(codeParam);
+      if (tokenParam) setInitialLookupToken(tokenParam);
     }
 
     if (!paymentParam || !codeParam) return;
@@ -275,6 +324,7 @@ export default function App() {
       nextParams.delete('payment');
       nextParams.delete('provider');
       nextParams.delete('session_id');
+      nextParams.delete('token');
       const qs = nextParams.toString();
       window.history.replaceState({}, '', `${window.location.pathname}${qs ? `?${qs}` : ''}`);
     };
@@ -283,6 +333,7 @@ export default function App() {
       setDemoModal({
         orderCode: codeParam,
         sessionId: sessionParam,
+        orderToken: tokenParam || undefined,
         busy: false,
         error: null,
       });
@@ -292,6 +343,7 @@ export default function App() {
 
     if (paymentParam === 'cancel') {
       setInitialLookupCode(codeParam);
+      if (tokenParam) setInitialLookupToken(tokenParam);
       setPaymentBanner({
         type: 'cancel',
         code: codeParam,
@@ -307,6 +359,7 @@ export default function App() {
           order_code: codeParam,
           provider: providerParam || undefined,
           session_id: sessionParam || undefined,
+          order_token: tokenParam || undefined,
         })
         .then((res) => {
           upsertLocalOrder(res.order);
@@ -320,6 +373,7 @@ export default function App() {
             });
           } else {
             setInitialLookupCode(codeParam);
+            if (tokenParam) setInitialLookupToken(tokenParam);
             setPaymentBanner({
               type: 'cancel',
               code: codeParam,
@@ -363,18 +417,27 @@ export default function App() {
       setSelectedLocationId(nextLoc);
       if (nextLoc) setHoursTabLocationId(nextLoc);
     }
+    if (nextView === 'bottega') {
+      setCartChannel('bottega');
+      if (nextLoc) setBottegaHubPreview(nextLoc);
+    } else if (nextView === 'storefront') {
+      setCartChannel('forno');
+    }
     if (typeof window !== 'undefined') {
       const targetUrl =
         nextView === 'admin'
           ? '/admin'
           : nextView === 'orders'
           ? '/ordini'
+          : nextView === 'bottega'
+          ? '/bottega'
           : nextLoc
           ? `/${nextLoc}`
           : '/';
       if (window.location.pathname !== targetUrl) {
         window.history.pushState({}, '', targetUrl);
       }
+      window.scrollTo({ top: 0, behavior: 'smooth' });
     }
   }, []);
 
@@ -419,11 +482,11 @@ export default function App() {
           setCartAdjustmentNotice(
             `Sede cambiata in ${locName}: rimossi ${removedNames.length} articoli non ordinabili in questa sede (${removedNames.join(
               ', '
-            )}).${priceUpdatedCount > 0 ? ' Prezzi aggiornati al listino della sede.' : ''}`
+            )}).`
           );
         } else if (priceUpdatedCount > 0) {
           setCartAdjustmentNotice(
-            `Sede cambiata in ${locName}: prezzi del carrello aggiornati al listino della sede.`
+            `Sede cambiata in ${locName}: prezzi del carrello aggiornati al listino unico.`
           );
         } else {
           setCartAdjustmentNotice(null);
@@ -441,11 +504,27 @@ export default function App() {
     return map;
   }, [cart]);
 
-  const totalCartCount = useMemo(() => cart.reduce((acc, c) => acc + c.quantity, 0), [cart]);
-  const totalCartAmount = useMemo(
+  const bottegaQtyByKey = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const c of bottegaCart) map.set(c.key, c.quantity);
+    return map;
+  }, [bottegaCart]);
+
+  const totalFornoCount = useMemo(() => cart.reduce((acc, c) => acc + c.quantity, 0), [cart]);
+  const totalBottegaCount = useMemo(
+    () => bottegaCart.reduce((acc, c) => acc + c.quantity, 0),
+    [bottegaCart]
+  );
+  const totalCartCount = totalFornoCount + totalBottegaCount;
+  const totalFornoAmount = useMemo(
     () => cart.reduce((acc, c) => acc + c.item.price * c.quantity, 0),
     [cart]
   );
+  const totalBottegaAmount = useMemo(
+    () => bottegaCart.reduce((acc, c) => acc + c.unitPrice * c.quantity, 0),
+    [bottegaCart]
+  );
+  const totalCartAmount = totalFornoAmount + totalBottegaAmount;
 
   const updateCartQty = (itemId: string, delta: number) => {
     const itemObj = menu.find((m) => m.id === itemId);
@@ -466,6 +545,54 @@ export default function App() {
     });
   };
 
+  const updateBottegaCartByKey = (entryKey: string, delta: number) => {
+    setBottegaCart((prev) => {
+      const idx = prev.findIndex((c) => c.key === entryKey);
+      if (idx === -1) return prev;
+      const entry = prev[idx];
+      const nextQty = entry.quantity + delta;
+      if (nextQty <= 0) return prev.filter((c) => c.key !== entryKey);
+      if (!entry.supplierAvailable) {
+        const totalLocal =
+          (entry.stockByWarehouse.cesate || 0) +
+          (entry.stockByWarehouse.garbagnate || 0) +
+          (entry.stockByWarehouse.arese || 0);
+        if (nextQty > totalLocal) return prev;
+      }
+      return prev.map((c, i) => (i === idx ? { ...c, quantity: nextQty } : c));
+    });
+  };
+
+  const addBottegaItem = (
+    item: MenuItem,
+    variantId: string | null,
+    variantTitle: string | null,
+    unitPrice: number,
+    stockByWarehouse: Record<LocationId, number>,
+    supplierAvailable: boolean
+  ) => {
+    const key = `${item.id}::${variantId || ''}`;
+    setBottegaCart((prev) => {
+      const idx = prev.findIndex((c) => c.key === key);
+      if (idx === -1) {
+        return [
+          ...prev,
+          {
+            key,
+            item,
+            variantId,
+            variantTitle,
+            unitPrice,
+            stockByWarehouse,
+            supplierAvailable,
+            quantity: 1,
+          },
+        ];
+      }
+      return prev.map((c, i) => (i === idx ? { ...c, quantity: c.quantity + 1 } : c));
+    });
+  };
+
   const handleOrderCreated = (order: OrderRow) => {
     setRecentLocalOrders((prev) => {
       const next = [order, ...prev].slice(0, 8);
@@ -483,8 +610,42 @@ export default function App() {
 
   const handleReorderItems = (
     locId: LocationId,
-    items: Array<{ menu_item_id: string; quantity: number }>
+    items: Array<{ menu_item_id: string; variant_id?: string | null; quantity: number }>,
+    channel?: OrderRow['channel']
   ) => {
+    if (channel === 'bottega_dropship') {
+      const bottegaMap = new Map(bottegaMenu.map((m) => [m.id, m]));
+      const nextBottega: BottegaCartEntry[] = [];
+      for (const entry of items) {
+        const product = bottegaMap.get(entry.menu_item_id);
+        if (!product) continue;
+        const vr = entry.variant_id
+          ? product.variants?.find((v) => v.external_variant_id === entry.variant_id)
+          : undefined;
+        const supAvail =
+          (vr?.availability || product.supplier_availability || 'in_stock') === 'in_stock';
+        const stock = vr?.stock_by_warehouse ||
+          product.stock_by_warehouse || { cesate: 0, garbagnate: 0, arese: 0 };
+        nextBottega.push({
+          key: `${product.id}::${entry.variant_id || ''}`,
+          item: product,
+          variantId: entry.variant_id || null,
+          variantTitle: vr?.title || null,
+          unitPrice: vr?.price ?? product.price,
+          stockByWarehouse: stock,
+          supplierAvailable: supAvail,
+          quantity: entry.quantity,
+        });
+      }
+      navigateTo('bottega', locId);
+      if (nextBottega.length > 0) {
+        setBottegaCart(nextBottega);
+        setCartChannel('bottega');
+        setCartOpen(true);
+      }
+      return;
+    }
+
     const menuMap = new Map(menu.map((m) => [m.id, m]));
     const nextCart: CartEntry[] = [];
     const skipped: string[] = [];
@@ -502,6 +663,7 @@ export default function App() {
     navigateTo('storefront', locId);
     if (nextCart.length > 0) {
       setCart(nextCart);
+      setCartChannel('forno');
       setCartAdjustmentNotice(
         skipped.length > 0
           ? `Alcuni prodotti storici non sono più disponibili (${skipped.join(', ')}).`
@@ -550,6 +712,35 @@ export default function App() {
     [visibleMenuForLocation, selectedLocationId]
   );
 
+  const bottegaCategories = useMemo(() => {
+    const set = new Set<string>();
+    for (const it of bottegaMenu) set.add(it.category);
+    return Array.from(set);
+  }, [bottegaMenu]);
+
+  const filteredBottegaMenu = useMemo(() => {
+    const q = bottegaSearch.trim().toLowerCase();
+    return bottegaMenu.filter((it) => {
+      if (
+        bottegaHubPreview !== 'all' &&
+        it.enabled_locations &&
+        !it.enabled_locations.includes(bottegaHubPreview)
+      ) {
+        return false;
+      }
+      if (bottegaCategory !== 'all' && it.category !== bottegaCategory) return false;
+      if (q) {
+        return (
+          it.name.toLowerCase().includes(q) ||
+          it.description.toLowerCase().includes(q) ||
+          it.category.toLowerCase().includes(q) ||
+          (it.supplier_name || '').toLowerCase().includes(q)
+        );
+      }
+      return true;
+    });
+  }, [bottegaMenu, bottegaHubPreview, bottegaCategory, bottegaSearch]);
+
   const activeLocationObj = selectedLocationId ? locationMap.get(selectedLocationId) ?? null : null;
   const activeAvailability =
     availabilityByLocation?.[selectedLocationId ?? 'cesate'] ?? null;
@@ -565,6 +756,17 @@ export default function App() {
     setTimeout(() => {
       document.getElementById('menu-catalogo')?.scrollIntoView({ behavior: 'smooth' });
     }, 60);
+  };
+
+  const openCartDrawer = () => {
+    if (view === 'bottega') {
+      setCartChannel('bottega');
+    } else if (totalFornoCount === 0 && totalBottegaCount > 0) {
+      setCartChannel('bottega');
+    } else {
+      setCartChannel('forno');
+    }
+    setCartOpen(true);
   };
 
   return (
@@ -584,7 +786,11 @@ export default function App() {
               className="h-9 w-auto object-contain"
             />
             <span className="font-display text-sm font-semibold tracking-tight text-[#141619]">
-              {activeLocationObj ? activeLocationObj.short_name : 'Multi-Point'}
+              {view === 'bottega'
+                ? 'Bottega Tipica'
+                : activeLocationObj
+                ? activeLocationObj.short_name
+                : 'Multi-Point'}
             </span>
           </button>
 
@@ -592,15 +798,21 @@ export default function App() {
           <nav className="hidden md:flex items-center gap-6 text-sm font-medium text-[#525866]">
             <button
               type="button"
-              onClick={() => {
-                setView('storefront');
-                setTimeout(() => document.getElementById('menu-catalogo')?.scrollIntoView({ behavior: 'smooth' }), 50);
-              }}
+              onClick={() => navigateTo('storefront', selectedLocationId)}
               className={`hover:text-[#141619] transition-colors whitespace-nowrap shrink-0 ${
                 view === 'storefront' ? 'text-[#141619] underline underline-offset-8 decoration-[#991B1B]' : ''
               }`}
             >
-              Menu
+              Menu Forno
+            </button>
+            <button
+              type="button"
+              onClick={() => navigateTo('bottega', selectedLocationId)}
+              className={`hover:text-[#141619] transition-colors whitespace-nowrap shrink-0 ${
+                view === 'bottega' ? 'text-[#141619] underline underline-offset-8 decoration-[#991B1B]' : ''
+              }`}
+            >
+              Bottega Tipica
             </button>
             <button
               type="button"
@@ -636,7 +848,7 @@ export default function App() {
           <div className="flex items-center gap-3 shrink-0">
             <button
               type="button"
-              onClick={() => setCartOpen(true)}
+              onClick={openCartDrawer}
               className="inline-flex items-center gap-2 rounded-lg bg-[#991B1B] px-4 py-2 text-xs font-semibold text-white hover:bg-[#7F1D1D] transition-colors whitespace-nowrap shrink-0"
             >
               <ShoppingBag className="h-4 w-4" />
@@ -656,21 +868,28 @@ export default function App() {
             onClick={() => navigateTo('storefront', selectedLocationId)}
             className={`px-2 py-1 whitespace-nowrap ${view === 'storefront' ? 'text-[#991B1B] font-semibold' : ''}`}
           >
-            Menu
+            Forno
+          </button>
+          <button
+            type="button"
+            onClick={() => navigateTo('bottega', selectedLocationId)}
+            className={`px-2 py-1 whitespace-nowrap ${view === 'bottega' ? 'text-[#991B1B] font-semibold' : ''}`}
+          >
+            Bottega
           </button>
           <button
             type="button"
             onClick={() => navigateTo('orders', selectedLocationId)}
             className={`px-2 py-1 whitespace-nowrap ${view === 'orders' ? 'text-[#991B1B] font-semibold' : ''}`}
           >
-            I Miei Ordini
+            Ordini
           </button>
           <button
             type="button"
             onClick={() => navigateTo('admin', null)}
             className={`px-2 py-1 whitespace-nowrap ${view === 'admin' ? 'text-[#991B1B] font-semibold' : ''}`}
           >
-            Gestione Sedi
+            Sedi
           </button>
         </div>
       </header>
@@ -740,17 +959,355 @@ export default function App() {
             customerOrders={customerOrders}
             paymentCapabilities={settings?.payment_capabilities ?? null}
             initialOrderCode={initialLookupCode}
+            initialOrderToken={initialLookupToken}
             onCustomerAuthenticated={(c, orders) => {
               setLoggedCustomer(c);
               setCustomerOrders(orders);
             }}
-            onCustomerLogout={() => {
+            onCustomerLogout={async () => {
+              await api.logoutCustomer().catch(() => {});
               setLoggedCustomer(null);
               setCustomerOrders([]);
             }}
             onOrderUpdated={upsertLocalOrder}
             onReorderItems={handleReorderItems}
           />
+        ) : view === 'bottega' ? (
+          <>
+            {/* BOTTEGA TIPICA DEDICATED STOREFRONT (/bottega) */}
+            <section className="border-b border-[#E4E5E7] bg-white">
+              <div className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8 py-10 lg:py-14">
+                <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 lg:gap-12 items-stretch">
+                  <div className="lg:col-span-7 flex flex-col justify-between space-y-6">
+                    <div className="space-y-4">
+                      <p className="text-xs font-medium text-[#525866]">
+                        Selezione Artigianale DropSync · Listino Unico Multi-Point · IVA Inclusa
+                      </p>
+                      <h1 className="font-display text-3xl sm:text-4xl lg:text-5xl font-semibold tracking-tight text-[#141619] text-balance leading-[1.12]">
+                        Bottega Tipica Pizz&apos;Orto
+                      </h1>
+                      <p className="max-w-xl text-base text-[#525866] leading-relaxed">
+                        Oli extravergine, taralli artigianali, vini del Salento e conserve selezionate.
+                        Ordina con pagamento online: i prodotti già in sede sono in <strong>pronta consegna</strong>, il resto entra nel lotto settimanale del <strong>lunedì alle 13:00</strong>.
+                      </p>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 border-t border-[#E4E5E7] pt-5 text-xs">
+                      <div>
+                        <span className="text-[#525866]">Prossimo lotto cumulativo</span>
+                        <p className="mt-1 font-semibold text-[#141619]">
+                          {settings?.bottega?.next_batch_week || 'Settimanale'} ·{' '}
+                          {settings?.bottega?.cutoff_label || 'Lunedì entro le 13:00'}
+                        </p>
+                      </div>
+                      <div>
+                        <span className="text-[#525866]">Ritiro nei Point Pizz&apos;Orto</span>
+                        <p className="mt-1 font-semibold text-emerald-700">
+                          Gratuito · Cesate, Garbagnate, Arese
+                        </p>
+                      </div>
+                      <div>
+                        <span className="text-[#525866]">Consegna a casa (da Garbagnate)</span>
+                        <p className="mt-1 font-semibold text-[#141619] tabular-nums">
+                          {formatEuro(settings?.bottega?.delivery_fee ?? 5)} sotto{' '}
+                          {formatEuro(settings?.bottega?.free_delivery_threshold ?? 50)} · Gratis da{' '}
+                          {formatEuro(settings?.bottega?.free_delivery_threshold ?? 50)}
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="lg:col-span-5">
+                    <div className="h-64 sm:h-72 lg:h-full w-full overflow-hidden rounded-xl border border-[#E4E5E7]">
+                      <ResilientImage
+                        src={BOTTEGA_HERO_IMG}
+                        alt="Bottega Tipica Pizz'Orto: olio extravergine, taralli e conserve artigianali"
+                        fallbackLabel="Bottega Tipica Pizz'Orto"
+                        className="h-full w-full object-cover"
+                      />
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </section>
+
+            {/* FILTERS & HUB AVAILABILITY PREVIEW */}
+            <section className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8 py-10 space-y-6">
+              <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 border-b border-[#E4E5E7] pb-5">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-xs font-medium text-[#525866] mr-1">
+                    Vetrina &amp; Pronta consegna su:
+                  </span>
+                  <div className="flex flex-wrap items-center gap-1 rounded-lg bg-[#EBECE8] p-1">
+                    <button
+                      type="button"
+                      onClick={() => setBottegaHubPreview('all')}
+                      className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                        bottegaHubPreview === 'all'
+                          ? 'bg-white text-[#141619] shadow-sm'
+                          : 'text-[#525866] hover:text-[#141619]'
+                      }`}
+                    >
+                      Tutti i Point
+                    </button>
+                    {locations.map((loc) => (
+                      <button
+                        key={loc.id}
+                        type="button"
+                        onClick={() => setBottegaHubPreview(loc.id)}
+                        className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                          bottegaHubPreview === loc.id
+                            ? 'bg-white text-[#141619] shadow-sm'
+                            : 'text-[#525866] hover:text-[#141619]'
+                        }`}
+                      >
+                        {loc.short_name}
+                        {loc.id === 'garbagnate' ? ' (Hub)' : ''}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="relative">
+                  <Search className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-[#9CA3AF]" />
+                  <input
+                    type="text"
+                    value={bottegaSearch}
+                    onChange={(e) => setBottegaSearch(e.target.value)}
+                    placeholder="Cerca olio, taralli, vini..."
+                    className="w-full sm:w-72 rounded-lg border border-[#E4E5E7] bg-white pl-9 pr-3 py-2 text-sm text-[#141619] focus:border-[#991B1B] focus:outline-none"
+                  />
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setBottegaCategory('all')}
+                  className={`rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                    bottegaCategory === 'all'
+                      ? 'border-[#141619] bg-[#141619] text-white'
+                      : 'border-[#E4E5E7] bg-white text-[#525866] hover:text-[#141619]'
+                  }`}
+                >
+                  Tutte le categorie
+                </button>
+                {bottegaCategories.map((cat) => (
+                  <button
+                    key={cat}
+                    type="button"
+                    onClick={() => setBottegaCategory(cat)}
+                    className={`rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                      bottegaCategory === cat
+                        ? 'border-[#141619] bg-[#141619] text-white'
+                        : 'border-[#E4E5E7] bg-white text-[#525866] hover:text-[#141619]'
+                    }`}
+                  >
+                    {cat}
+                  </button>
+                ))}
+              </div>
+
+              {filteredBottegaMenu.length === 0 ? (
+                <div className="rounded-xl border border-[#E4E5E7] bg-white p-12 text-center space-y-3">
+                  <p className="text-sm font-medium text-[#141619]">
+                    {bottegaMenu.length === 0
+                      ? 'Il catalogo Bottega Tipica è in fase di caricamento dai fornitori'
+                      : 'Nessun prodotto trovato con questi filtri'}
+                  </p>
+                  {bottegaMenu.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setBottegaSearch('');
+                        setBottegaCategory('all');
+                      }}
+                      className="text-xs font-medium text-[#991B1B] underline underline-offset-4"
+                    >
+                      Ripristina filtri
+                    </button>
+                  )}
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+                  {filteredBottegaMenu.map((item) => {
+                    const variants = item.variants || [];
+                    const selectedVarId =
+                      variants.length > 0
+                        ? selectedVariantByItem[item.id] &&
+                          variants.some((v) => v.external_variant_id === selectedVariantByItem[item.id])
+                          ? selectedVariantByItem[item.id]
+                          : variants[0].external_variant_id
+                        : null;
+                    const activeVariant = selectedVarId
+                      ? variants.find((v) => v.external_variant_id === selectedVarId) || null
+                      : null;
+
+                    const unitPrice = activeVariant ? activeVariant.price : item.price;
+                    const stockMap =
+                      activeVariant?.stock_by_warehouse ||
+                      item.stock_by_warehouse || { cesate: 0, garbagnate: 0, arese: 0 };
+                    const localReadyQty =
+                      bottegaHubPreview === 'all'
+                        ? (stockMap.cesate ?? 0) + (stockMap.garbagnate ?? 0) + (stockMap.arese ?? 0)
+                        : stockMap[bottegaHubPreview] ?? 0;
+                    const enabledPointNames = (item.enabled_locations ?? ['cesate', 'garbagnate', 'arese'])
+                      .map((lid) => locationMap.get(lid)?.short_name || lid)
+                      .join(' · ');
+                    const supAvail =
+                      (activeVariant?.availability || item.supplier_availability || 'in_stock') ===
+                      'in_stock';
+                    const entryKey = `${item.id}::${selectedVarId || ''}`;
+                    const qty = bottegaQtyByKey.get(entryKey) || 0;
+                    const cardImg = activeVariant?.image_url || item.image_url || BOTTEGA_HERO_IMG;
+
+                    return (
+                      <article
+                        key={item.id}
+                        className="group flex flex-col justify-between overflow-hidden rounded-xl border border-[#E4E5E7] bg-white hover:border-[#C5C7CC] transition-colors"
+                      >
+                        <div>
+                          <div className="aspect-[4/3] w-full overflow-hidden bg-[#EBECE8]">
+                            <ResilientImage
+                              src={cardImg}
+                              alt={item.name}
+                              fallbackLabel={item.name}
+                              className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.02]"
+                            />
+                          </div>
+                          <div className="p-5 pb-0 space-y-2">
+                            <div className="flex flex-wrap items-center gap-1.5 text-xs text-[#525866]">
+                              <span>{item.category}</span>
+                              <span aria-hidden="true">·</span>
+                              <span>{item.supplier_name || 'Macchia del Barone'}</span>
+                            </div>
+                            <h3 className="text-base font-semibold text-[#141619]">{item.name}</h3>
+                            {item.description && (
+                              <p className="text-xs text-[#525866] leading-relaxed line-clamp-2">
+                                {item.description}
+                              </p>
+                            )}
+
+                            {variants.length > 0 && (
+                              <div className="pt-1 space-y-1">
+                                <span className="block text-[11px] font-medium text-[#525866]">
+                                  Formato / Variante:
+                                </span>
+                                <div className="flex flex-wrap gap-1.5">
+                                  {variants.map((v) => {
+                                    const active = v.external_variant_id === selectedVarId;
+                                    return (
+                                      <button
+                                        key={v.id}
+                                        type="button"
+                                        onClick={() =>
+                                          setSelectedVariantByItem((prev) => ({
+                                            ...prev,
+                                            [item.id]: v.external_variant_id,
+                                          }))
+                                        }
+                                        className={`rounded-md border px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap ${
+                                          active
+                                            ? 'border-[#141619] bg-[#141619] text-white'
+                                            : 'border-[#E4E5E7] bg-[#F7F7F5] text-[#141619] hover:border-[#9CA3AF]'
+                                        }`}
+                                      >
+                                        {v.title} · {formatEuro(v.price)}
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+                              </div>
+                            )}
+
+                            <p className="text-xs font-medium pt-1">
+                              {localReadyQty > 0 ? (
+                                <span className="text-emerald-700">
+                                  {bottegaHubPreview === 'all'
+                                    ? `Pronta consegna (${localReadyQty} disp. totali)`
+                                    : `Pronta consegna a ${
+                                        locationMap.get(bottegaHubPreview)?.short_name || bottegaHubPreview
+                                      } (${localReadyQty} disp.)`}
+                                </span>
+                              ) : supAvail ? (
+                                <span className="text-[#525866]">
+                                  Su ordinazione · Lotto {settings?.bottega?.next_batch_week || ''} (chiusura lunedì 13:00)
+                                </span>
+                              ) : (
+                                <span className="text-amber-700">
+                                  Disponibile fino ad esaurimento scorte sedi
+                                </span>
+                              )}
+                            </p>
+                            {enabledPointNames && (
+                              <p className="text-[11px] text-[#525866]">
+                                Ritiro Point: {enabledPointNames}
+                              </p>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="m-5 mt-4 flex items-center justify-between pt-3 border-t border-[#F0F0EE]">
+                          <div>
+                            <span className="font-mono text-base font-semibold text-[#141619] tabular-nums">
+                              {formatEuro(unitPrice)}
+                            </span>
+                            <span className="block text-[11px] text-[#525866]">IVA inclusa</span>
+                          </div>
+
+                          {!supAvail &&
+                          localReadyQty <= 0 &&
+                          stockMap.cesate + stockMap.garbagnate + stockMap.arese <= 0 ? (
+                            <span className="text-xs font-medium text-[#525866]">Esaurito</span>
+                          ) : qty === 0 ? (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                addBottegaItem(
+                                  item,
+                                  selectedVarId,
+                                  activeVariant?.title || null,
+                                  unitPrice,
+                                  stockMap,
+                                  supAvail
+                                )
+                              }
+                              className="inline-flex items-center gap-1.5 rounded-lg border border-[#141619] px-3.5 py-1.5 text-xs font-medium text-[#141619] hover:bg-[#141619] hover:text-white transition-colors whitespace-nowrap"
+                            >
+                              <Plus className="h-3.5 w-3.5" />
+                              Aggiungi
+                            </button>
+                          ) : (
+                            <div className="flex items-center gap-2">
+                              <button
+                                type="button"
+                                onClick={() => updateBottegaCartByKey(entryKey, -1)}
+                                className="flex h-8 w-8 items-center justify-center rounded-md border border-[#E4E5E7] hover:bg-[#F7F7F5]"
+                                aria-label={`Riduci ${item.name}`}
+                              >
+                                <Minus className="h-3.5 w-3.5" />
+                              </button>
+                              <span className="w-5 text-center font-mono text-sm font-semibold tabular-nums">
+                                {qty}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => updateBottegaCartByKey(entryKey, 1)}
+                                className="flex h-8 w-8 items-center justify-center rounded-md bg-[#141619] text-white hover:bg-[#272A30]"
+                                aria-label={`Aumenta ${item.name}`}
+                              >
+                                <Plus className="h-3.5 w-3.5" />
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      </article>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
+          </>
         ) : (
           <>
             {/* POINT SELECTOR BAR */}
@@ -942,6 +1499,49 @@ export default function App() {
                     </div>
                   </button>
                 ))}
+              </div>
+            </section>
+
+            {/* COMPACT BOTTEGA TIPICA SHOWCASE ON HOME */}
+            <section className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8 pb-12">
+              <div className="grid grid-cols-1 lg:grid-cols-12 overflow-hidden rounded-xl border border-[#E4E5E7] bg-white items-stretch">
+                <div className="lg:col-span-5 h-56 lg:h-auto overflow-hidden bg-[#EBECE8]">
+                  <ResilientImage
+                    src={BOTTEGA_HERO_IMG}
+                    alt="Bottega Tipica Pizz'Orto: selezione olio, vini e taralli"
+                    fallbackLabel="Bottega Tipica Pizz'Orto"
+                    className="h-full w-full object-cover"
+                  />
+                </div>
+                <div className="lg:col-span-7 p-6 sm:p-8 flex flex-col justify-between gap-5">
+                  <div className="space-y-2.5">
+                    <p className="text-xs font-medium text-[#525866]">
+                      Novità Multi-Point · Pronta consegna in sede &amp; lotti del lunedì · Spedizione gratuita da{' '}
+                      {formatEuro(settings?.bottega?.free_delivery_threshold ?? 50)}
+                    </p>
+                    <h2 className="font-display text-2xl font-semibold text-[#141619]">
+                      Bottega Tipica: Oli, Vini, Taralli &amp; Conserve
+                    </h2>
+                    <p className="text-sm text-[#525866] leading-relaxed max-w-xl">
+                      Sfoglia i prodotti artigianali selezionati dai nostri fornitori con listino unico su tutte le sedi: puoi ritirare subito ciò che è già in negozio o riceverlo a domicilio dal centro di Garbagnate.
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-4">
+                    <button
+                      type="button"
+                      onClick={() => navigateTo('bottega', selectedLocationId)}
+                      className="inline-flex items-center gap-2 rounded-lg bg-[#991B1B] px-5 py-2.5 text-xs font-semibold text-white hover:bg-[#7F1D1D] transition-colors whitespace-nowrap"
+                    >
+                      Esplora la Bottega Tipica
+                      <ArrowRight className="h-4 w-4" />
+                    </button>
+                    <span className="text-xs text-[#525866]">
+                      {bottegaMenu.length > 0
+                        ? `${bottegaMenu.length} specialità disponibili online`
+                        : 'Ritiro gratuito ai 3 Point'}
+                    </span>
+                  </div>
+                </div>
               </div>
             </section>
 
@@ -1307,9 +1907,17 @@ export default function App() {
       <CartDrawer
         isOpen={cartOpen}
         onClose={() => setCartOpen(false)}
+        activeChannel={cartChannel}
+        onChangeChannel={setCartChannel}
+        onNavigateBottega={() => navigateTo('bottega', selectedLocationId)}
+        onNavigateForno={() => navigateTo('storefront', selectedLocationId)}
         cart={cart}
         onUpdateQty={updateCartQty}
         onClearCart={() => setCart([])}
+        bottegaCart={bottegaCart}
+        onUpdateBottegaQty={updateBottegaCartByKey}
+        onClearBottegaCart={() => setBottegaCart([])}
+        bottegaSettings={settings?.bottega ?? null}
         locations={locations}
         selectedLocationId={selectedLocationId}
         onSelectLocation={(locId) => handleSelectLocation(locId)}
@@ -1362,6 +1970,7 @@ export default function App() {
                     const res = await api.completeDemoPayment({
                       order_code: demoModal.orderCode,
                       session_id: demoModal.sessionId,
+                      order_token: demoModal.orderToken,
                     });
                     upsertLocalOrder(res.order);
                     setVerifiedReceiptOrder(res.order);

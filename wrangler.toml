@@ -8,3 +8,6 @@ binding = "DB"
 database_name = "pizzorto-cesate-db"
 database_id = "249d03ef-6762-4a0e-b169-7eec573a9d15"
 migrations_dir = "migrations"
+
+[vars]
+APP_URL = "https://pizzortocesate.phoenixonline.it"

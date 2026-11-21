@@ -1,12 +1,38 @@
+import {
+  BOTTEGA_CHANNEL,
+  adjustBottegaWarehouseStock as _adjustBottegaWarehouseStock,
+  createBottegaOrder,
+  createBottegaPointRequest as _createBottegaPointRequest,
+  exportBottegaBatchCsv as _exportBottegaBatchCsv,
+  finalizeBottegaOrderOnPaid,
+  getBottegaAdminOverview as _getBottegaAdminOverview,
+  getBottegaBatchSchedule,
+  getBottegaMenuItems as _getBottegaMenuItems,
+  getBottegaSettings as _getBottegaSettings,
+  importBottegaManualFallback as _importBottegaManualFallback,
+  sanitizeBottegaCatalogForViewer,
+  syncBottegaFromDropSync as _syncBottegaFromDropSync,
+  transferBottegaWarehouseStock as _transferBottegaWarehouseStock,
+  updateBottegaLogisticsStatus as _updateBottegaLogisticsStatus,
+  updateBottegaProductPricing as _updateBottegaProductPricing,
+  updateBottegaSettings as _updateBottegaSettings,
+} from './bottega-service';
 import type { DbClient } from './db-adapter';
+import {
+  calculateBottegaSellingPrice,
+  getDropSyncConfig,
+  type DropSyncEnv,
+} from './dropsync-client';
 import { getGeneratedProductImage } from './generated-images';
 import {
+  cleanNotificationEnvValue,
   getNotificationCapabilities,
   sendRealEmail,
   sendRealSmsOrWhatsapp,
   type NotificationEnv,
 } from './notification-providers';
 import {
+  cleanPaymentEnvValue,
   createCheckoutForOrder,
   getPaymentCapabilities,
   verifyProviderSession,
@@ -18,6 +44,20 @@ import {
   slugify,
   type ScrapedMenuItem,
 } from './pizzorto-scraper';
+import {
+  AppError,
+  hasDisallowedControlChars,
+  hashSecretPbkdf2,
+  isValidEmailAddress,
+  isValidIsoDate,
+  maskPersonName,
+  resolveSessionSecret,
+  sha256Hex,
+  signOrderAccessToken,
+  timingSafeEqualString,
+  verifyOrderAccessToken,
+  verifySecretPbkdf2,
+} from './security';
 import type {
   AdminRole,
   AdminSessionUser,
@@ -25,7 +65,15 @@ import type {
   AggregatedProductLine,
   AvailabilityResponse,
   AvailablePickupDate,
+  BottegaFulfillmentMethod,
+  BottegaLogisticsOverview,
+  BottegaPointRequestRow,
+  BottegaSettings,
+  BottegaSupplierRow,
+  BottegaSyncLogRow,
+  BottegaVariantRow,
   CalendarOverrideRow,
+  CatalogSourceRow,
   CustomerRow,
   LabDispatchLogRow,
   LabReportResponse,
@@ -45,9 +93,11 @@ import type {
   PaymentProvider,
   PaymentStatus,
   PaymentTransactionRow,
+  ProductChannel,
   PublicSettings,
   StoreHoursRow,
   SyncLogRow,
+  UnifiedListinoRow,
 } from './types';
 
 export const LOCATION_IDS: LocationId[] = ['cesate', 'garbagnate', 'arese'];
@@ -106,6 +156,7 @@ const DEFAULT_ADMIN_USERS: Array<{
   { id: 'usr_staff_cesate', name: 'Dipendente Cesate', pin: '111111', role: 'staff', location_id: 'cesate' },
   { id: 'usr_staff_garbagnate', name: 'Dipendente Garbagnate', pin: '222222', role: 'staff', location_id: 'garbagnate' },
   { id: 'usr_staff_arese', name: 'Dipendente Arese', pin: '333333', role: 'staff', location_id: 'arese' },
+  { id: 'usr_warehouse_garbagnate', name: 'Magazzino Hub Garbagnate', pin: '444444', role: 'warehouse', location_id: 'garbagnate' },
   { id: 'usr_lab_central', name: 'Laboratorio Centrale', pin: '191919', role: 'lab', location_id: null },
 ];
 
@@ -206,14 +257,6 @@ function formatItalianDate(dateStr: string): string {
   return `${d} ${MONTHS_IT[m - 1]} ${y}`;
 }
 
-async function sha256Hex(input: string): Promise<string> {
-  const data = new TextEncoder().encode(input);
-  const digest = await crypto.subtle.digest('SHA-256', data);
-  return Array.from(new Uint8Array(digest))
-    .map((b) => b.toString(16).padStart(2, '0'))
-    .join('');
-}
-
 async function ensureTableColumns(
   db: DbClient,
   table: string,
@@ -301,6 +344,19 @@ async function ensureMultisedeSchema(db: DbClient): Promise<void> {
     ['official_price', 'REAL'],
     ['source_presence', "TEXT NOT NULL DEFAULT '[]'"],
     ['owner_location_id', 'TEXT'],
+    ['channel', "TEXT NOT NULL DEFAULT 'point_forno'"],
+    ['external_id', 'TEXT'],
+    ['supplier_id', 'TEXT'],
+    ['supplier_name', 'TEXT'],
+    ['supplier_sku', 'TEXT'],
+    ['supplier_price', 'REAL'],
+    ['pricing_mode', "TEXT NOT NULL DEFAULT 'markup_pct'"],
+    ['markup_pct', 'REAL'],
+    ['supplier_availability', "TEXT NOT NULL DEFAULT 'in_stock'"],
+    ['has_variants', 'INTEGER NOT NULL DEFAULT 0'],
+    ['missing_price', 'INTEGER NOT NULL DEFAULT 0'],
+    ['dropsync_updated_at', 'TEXT'],
+    ['min_stock', 'INTEGER NOT NULL DEFAULT 0'],
   ]);
 
   await ensureTableColumns(db, 'orders', [
@@ -312,10 +368,32 @@ async function ensureMultisedeSchema(db: DbClient): Promise<void> {
     ['paid_at', 'TEXT'],
     ['payment_checkout_url', 'TEXT'],
     ['ready_notified_at', 'TEXT'],
+    ['channel', "TEXT NOT NULL DEFAULT 'point_forno'"],
+    ['fulfillment_method', 'TEXT'],
+    ['delivery_address', 'TEXT'],
+    ['delivery_fee', 'REAL NOT NULL DEFAULT 0'],
+    ['subtotal_amount', 'REAL'],
+    ['batch_week', 'TEXT'],
+  ]);
+
+  await ensureTableColumns(db, 'order_items', [
+    ['variant_id', 'TEXT'],
+    ['variant_label', 'TEXT'],
+    ['fulfillment_type', 'TEXT'],
+    ['batch_week', 'TEXT'],
+    ['logistics_status', 'TEXT'],
   ]);
 
   await ensureTableColumns(db, 'sync_logs', [
     ['garbagnate_enabled', 'INTEGER NOT NULL DEFAULT 1'],
+  ]);
+
+  await ensureTableColumns(db, 'admin_users', [
+    ['pin_hash', 'TEXT'],
+    ['pin_salt', 'TEXT'],
+    ['pin_algo', "TEXT NOT NULL DEFAULT 'pbkdf2_sha256'"],
+    ['pin_updated_at', 'TEXT'],
+    ['token_version', 'INTEGER NOT NULL DEFAULT 1'],
   ]);
 
   await db.execRaw(`
@@ -360,13 +438,167 @@ async function ensureMultisedeSchema(db: DbClient): Promise<void> {
       error_message TEXT,
       sent_at TEXT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS auth_rate_limits (
+      scope TEXT NOT NULL,
+      subject_key TEXT NOT NULL,
+      attempts INTEGER NOT NULL DEFAULT 0,
+      window_start TEXT NOT NULL,
+      locked_until TEXT,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (scope, subject_key)
+    );
+    CREATE TABLE IF NOT EXISTS revoked_tokens (
+      jti TEXT PRIMARY KEY,
+      expires_at TEXT NOT NULL,
+      revoked_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS webhook_events (
+      provider TEXT NOT NULL,
+      event_id TEXT NOT NULL,
+      order_id TEXT,
+      received_at TEXT NOT NULL,
+      PRIMARY KEY (provider, event_id)
+    );
+    CREATE TABLE IF NOT EXISTS security_audit_logs (
+      id TEXT PRIMARY KEY,
+      event_type TEXT NOT NULL,
+      actor_id TEXT,
+      ip_hash TEXT,
+      details_json TEXT NOT NULL DEFAULT '{}',
+      created_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS ds_suppliers (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      domain TEXT NOT NULL DEFAULT '',
+      base_url TEXT NOT NULL DEFAULT '',
+      strategy TEXT NOT NULL DEFAULT 'dropsync_api',
+      product_count INTEGER NOT NULL DEFAULT 0,
+      is_active INTEGER NOT NULL DEFAULT 1,
+      default_markup_pct REAL NOT NULL DEFAULT 50,
+      enabled_cesate INTEGER NOT NULL DEFAULT 1,
+      enabled_garbagnate INTEGER NOT NULL DEFAULT 1,
+      enabled_arese INTEGER NOT NULL DEFAULT 1,
+      delivery_hub TEXT NOT NULL DEFAULT 'garbagnate',
+      cutoff_dow INTEGER NOT NULL DEFAULT 1,
+      cutoff_time TEXT NOT NULL DEFAULT '13:00',
+      last_synced_at TEXT,
+      last_cursor TEXT,
+      last_etag TEXT,
+      updated_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS ds_variants (
+      id TEXT PRIMARY KEY,
+      menu_item_id TEXT NOT NULL,
+      external_variant_id TEXT NOT NULL,
+      sku TEXT,
+      title TEXT NOT NULL,
+      options_json TEXT NOT NULL DEFAULT '{}',
+      supplier_price REAL,
+      manual_price REAL,
+      pricing_mode TEXT NOT NULL DEFAULT 'markup_pct',
+      price REAL NOT NULL DEFAULT 0,
+      availability TEXT NOT NULL DEFAULT 'in_stock',
+      supplier_stock_qty INTEGER,
+      min_stock INTEGER NOT NULL DEFAULT 0,
+      image_url TEXT,
+      sort_order INTEGER NOT NULL DEFAULT 0,
+      is_active INTEGER NOT NULL DEFAULT 1,
+      updated_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS ds_warehouse_stock (
+      warehouse_id TEXT NOT NULL,
+      menu_item_id TEXT NOT NULL,
+      variant_id TEXT NOT NULL DEFAULT '',
+      quantity INTEGER NOT NULL DEFAULT 0,
+      reserved_quantity INTEGER NOT NULL DEFAULT 0,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (warehouse_id, menu_item_id, variant_id)
+    );
+    CREATE TABLE IF NOT EXISTS ds_stock_movements (
+      id TEXT PRIMARY KEY,
+      warehouse_id TEXT NOT NULL,
+      menu_item_id TEXT NOT NULL,
+      variant_id TEXT NOT NULL DEFAULT '',
+      movement_type TEXT NOT NULL,
+      quantity_delta INTEGER NOT NULL,
+      batch_week TEXT,
+      reference_id TEXT,
+      actor_id TEXT,
+      note TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS ds_point_requests (
+      id TEXT PRIMARY KEY,
+      batch_week TEXT NOT NULL,
+      location_id TEXT NOT NULL,
+      menu_item_id TEXT NOT NULL,
+      variant_id TEXT NOT NULL DEFAULT '',
+      quantity INTEGER NOT NULL,
+      logistics_status TEXT NOT NULL DEFAULT 'requested',
+      requested_by TEXT,
+      note TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS ds_sync_logs (
+      id TEXT PRIMARY KEY,
+      ran_at TEXT NOT NULL,
+      trigger_type TEXT NOT NULL,
+      sources_count INTEGER NOT NULL DEFAULT 0,
+      added_count INTEGER NOT NULL DEFAULT 0,
+      updated_count INTEGER NOT NULL DEFAULT 0,
+      deactivated_count INTEGER NOT NULL DEFAULT 0,
+      missing_price_count INTEGER NOT NULL DEFAULT 0,
+      status TEXT NOT NULL,
+      error_message TEXT,
+      details_json TEXT NOT NULL DEFAULT '{}'
+    );
+    CREATE TABLE IF NOT EXISTS catalog_sources (
+      id TEXT PRIMARY KEY,
+      kind TEXT NOT NULL,
+      name TEXT NOT NULL,
+      description TEXT NOT NULL DEFAULT '',
+      url_or_domain TEXT NOT NULL DEFAULT '',
+      is_active INTEGER NOT NULL DEFAULT 1,
+      markup_pct REAL NOT NULL DEFAULT 0,
+      enabled_cesate INTEGER NOT NULL DEFAULT 1,
+      enabled_garbagnate INTEGER NOT NULL DEFAULT 1,
+      enabled_arese INTEGER NOT NULL DEFAULT 1,
+      product_count INTEGER NOT NULL DEFAULT 0,
+      last_synced_at TEXT,
+      updated_at TEXT NOT NULL
+    );
+    INSERT OR IGNORE INTO catalog_sources
+      (id, kind, name, description, url_or_domain, is_active, markup_pct, enabled_cesate, enabled_garbagnate, enabled_arese, product_count, last_synced_at, updated_at)
+    VALUES
+      ('pizzorto_cesate', 'pizzorto', 'Pizz''Orto Cesate (pizzorto.it/cesate/menu)', 'Menu forno ufficiale di Cesate', 'https://www.pizzorto.it/cesate/menu', 1, 0, 1, 0, 0, 0, NULL, '2026-01-01T00:00:00.000Z'),
+      ('pizzorto_arese', 'pizzorto', 'Pizz''Orto Arese (pizzorto.it/arese/menu)', 'Menu forno ufficiale di Arese', 'https://www.pizzorto.it/arese/menu', 1, 0, 0, 0, 1, 0, NULL, '2026-01-01T00:00:00.000Z'),
+      ('pizzorto_garbagnate', 'pizzorto', 'Pizz''Orto Garbagnate (pizzorto.it/garbagnate/menu)', 'Menu forno ufficiale di Garbagnate', 'https://www.pizzorto.it/garbagnate/menu', 1, 0, 0, 1, 0, 0, NULL, '2026-01-01T00:00:00.000Z');
     CREATE INDEX IF NOT EXISTS idx_orders_location_pickup ON orders(location_id, pickup_date, status);
     CREATE INDEX IF NOT EXISTS idx_menu_items_canonical_slug ON menu_items(canonical_slug);
+    CREATE INDEX IF NOT EXISTS idx_menu_items_channel ON menu_items(channel, is_active);
+    CREATE INDEX IF NOT EXISTS idx_orders_channel ON orders(channel, batch_week, payment_status);
+    CREATE INDEX IF NOT EXISTS idx_ds_variants_item ON ds_variants(menu_item_id, sort_order);
+    CREATE INDEX IF NOT EXISTS idx_ds_point_req_batch ON ds_point_requests(batch_week, location_id);
+    CREATE INDEX IF NOT EXISTS idx_ds_stock_wh ON ds_warehouse_stock(warehouse_id, menu_item_id);
+    CREATE INDEX IF NOT EXISTS idx_catalog_sources_kind ON catalog_sources(kind, is_active);
     CREATE UNIQUE INDEX IF NOT EXISTS idx_payment_tx_provider_session ON payment_transactions(provider, provider_session_id);
     CREATE INDEX IF NOT EXISTS idx_payment_tx_order ON payment_transactions(order_id);
     CREATE INDEX IF NOT EXISTS idx_notif_deliveries_order ON notification_deliveries(order_id, event_type);
     CREATE INDEX IF NOT EXISTS idx_lab_dispatch_date ON lab_dispatch_logs(pickup_date, dispatch_type);
+    CREATE INDEX IF NOT EXISTS idx_revoked_tokens_expires ON revoked_tokens(expires_at);
+    CREATE INDEX IF NOT EXISTS idx_security_audit_created ON security_audit_logs(created_at);
   `);
+
+  await ensureTableColumns(db, 'ds_suppliers', [
+    ['enabled_cesate', 'INTEGER NOT NULL DEFAULT 1'],
+    ['enabled_garbagnate', 'INTEGER NOT NULL DEFAULT 1'],
+    ['enabled_arese', 'INTEGER NOT NULL DEFAULT 1'],
+  ]);
+  await ensureTableColumns(db, 'ds_variants', [
+    ['min_stock', 'INTEGER NOT NULL DEFAULT 0'],
+  ]);
 }
 
 let initializedInMemory = false;
@@ -433,13 +665,60 @@ async function runChunkedLocationMenuInserts(
   }
 }
 
+async function migrateAdminPinsToPbkdf2(db: DbClient): Promise<void> {
+  const now = nowIso();
+  const rows = await db.all<{
+    id: string;
+    pin: string;
+    pin_hash?: string | null;
+    pin_salt?: string | null;
+  }>('SELECT id, pin, pin_hash, pin_salt FROM admin_users');
+
+  for (const row of rows) {
+    const needsMigration = !row.pin_hash || !row.pin_salt || !row.pin.startsWith('pbkdf2$');
+    if (!needsMigration) continue;
+
+    let hashed: { encoded: string; salt: string; hash: string };
+    if (row.pin_hash && row.pin_salt) {
+      hashed = { encoded: row.pin_hash, salt: row.pin_salt, hash: row.pin_hash };
+    } else {
+      const plainPin = row.pin && !row.pin.startsWith('pbkdf2$') ? row.pin : '121212';
+      hashed = await hashSecretPbkdf2(plainPin);
+    }
+
+    await db.run(
+      `UPDATE admin_users
+       SET pin = ?,
+           pin_hash = ?,
+           pin_salt = ?,
+           pin_algo = 'pbkdf2_sha256',
+           pin_updated_at = COALESCE(pin_updated_at, ?),
+           token_version = COALESCE(token_version, 1)
+       WHERE id = ?`,
+      [`pbkdf2$${row.id}`, hashed.encoded, hashed.salt, now, row.id]
+    );
+  }
+
+  // Remove legacy plaintext admin_pin setting if present
+  await db.run("DELETE FROM settings WHERE key = 'admin_pin'").catch(() => {});
+}
+
 async function runEnsureSeeded(db: DbClient): Promise<void> {
   try {
-    const fastCheck = await db.first<{ value: string }>(
-      'SELECT value FROM settings WHERE key = ?',
-      ['seeded_fase2_v1']
-    );
-    if (fastCheck?.value === 'true') {
+    const [fase2Check, hardeningCheck, fase3Check, fase3V2Check, rbacV1Check] = await Promise.all([
+      db.first<{ value: string }>('SELECT value FROM settings WHERE key = ?', ['seeded_fase2_v1']),
+      db.first<{ value: string }>('SELECT value FROM settings WHERE key = ?', ['seeded_hardening_v1']),
+      db.first<{ value: string }>('SELECT value FROM settings WHERE key = ?', ['seeded_fase3_v1']),
+      db.first<{ value: string }>('SELECT value FROM settings WHERE key = ?', ['seeded_fase3_v2']),
+      db.first<{ value: string }>('SELECT value FROM settings WHERE key = ?', ['seeded_rbac_v1']),
+    ]);
+    if (
+      fase2Check?.value === 'true' &&
+      hardeningCheck?.value === 'true' &&
+      fase3Check?.value === 'true' &&
+      fase3V2Check?.value === 'true' &&
+      rbacV1Check?.value === 'true'
+    ) {
       initializedInMemory = true;
       return;
     }
@@ -461,8 +740,26 @@ async function runEnsureSeeded(db: DbClient): Promise<void> {
     ['sync_source_cesate', 'true'],
     ['sync_source_arese', 'true'],
     ['sync_source_garbagnate', 'true'],
-    ['admin_pin', '121212'],
+    ['ds_markup_pct', '50'],
+    ['ds_delivery_fee', '5.00'],
+    ['ds_free_delivery_threshold', '50.00'],
+    ['ds_cutoff_dow', '1'],
+    ['ds_cutoff_time', '13:00'],
+    ['ds_last_sync_at', ''],
+    ['ds_last_cursor', ''],
+    ['ds_last_etag', ''],
   ];
+
+  const existingAdminCount = await db.first<{ cnt: number }>('SELECT COUNT(*) as cnt FROM admin_users');
+  const seededAdminsWithHashes =
+    (existingAdminCount?.cnt ?? 0) === 0
+      ? await Promise.all(
+          DEFAULT_ADMIN_USERS.map(async (u) => ({
+            ...u,
+            hashed: await hashSecretPbkdf2(u.pin),
+          }))
+        )
+      : [];
 
   // Batched multi-row inserts (all strictly <= 80 params for Cloudflare D1 100-param limit)
   await Promise.all([
@@ -489,12 +786,29 @@ async function runEnsureSeeded(db: DbClient): Promise<void> {
         now,
       ])
     ),
-    db.run(
-      `INSERT OR IGNORE INTO admin_users
-        (id, name, pin, role, location_id, is_active, created_at, updated_at)
-       VALUES ${DEFAULT_ADMIN_USERS.map(() => '(?, ?, ?, ?, ?, 1, ?, ?)').join(', ')}`,
-      DEFAULT_ADMIN_USERS.flatMap((u) => [u.id, u.name, u.pin, u.role, u.location_id, now, now])
-    ),
+    ...(seededAdminsWithHashes.length > 0
+      ? [
+          db.run(
+            `INSERT OR IGNORE INTO admin_users
+              (id, name, pin, pin_hash, pin_salt, pin_algo, pin_updated_at, token_version, role, location_id, is_active, created_at, updated_at)
+             VALUES ${seededAdminsWithHashes
+               .map(() => "(?, ?, ?, ?, ?, 'pbkdf2_sha256', ?, 1, ?, ?, 1, ?, ?)")
+               .join(', ')}`,
+            seededAdminsWithHashes.flatMap((u) => [
+              u.id,
+              u.name,
+              `pbkdf2$${u.id}`,
+              u.hashed.encoded,
+              u.hashed.salt,
+              now,
+              u.role,
+              u.location_id,
+              now,
+              now,
+            ])
+          ),
+        ]
+      : []),
     db.run(
       `INSERT OR IGNORE INTO store_hours
         (day_of_week, is_open, open_morning, close_morning, open_afternoon, close_afternoon, pickup_slots)
@@ -510,6 +824,8 @@ async function runEnsureSeeded(db: DbClient): Promise<void> {
       ])
     ),
   ]);
+
+  await migrateAdminPinsToPbkdf2(db);
 
   // Seed per-location store hours using 1 count check query
   const locHoursCounts = await db.all<{ location_id: string; cnt: number }>(
@@ -691,9 +1007,92 @@ async function runEnsureSeeded(db: DbClient): Promise<void> {
     }
   }
 
+  const fase3V2Flag = await db.first<{ value: string }>(
+    'SELECT value FROM settings WHERE key = ?',
+    ['seeded_fase3_v2']
+  );
+  if (!fase3V2Flag || fase3V2Flag.value !== 'true') {
+    const srcSettings = await db.all<{ key: string; value: string }>(
+      "SELECT key, value FROM settings WHERE key IN ('sync_source_cesate', 'sync_source_arese', 'sync_source_garbagnate')"
+    );
+    const srcSettingMap = new Map(srcSettings.map((s) => [s.key, s.value]));
+    await Promise.all([
+      db.run(
+        `UPDATE menu_items
+         SET price = COALESCE(official_price, price),
+             markup_pct = COALESCE(markup_pct, 0),
+             pricing_mode = COALESCE(pricing_mode, 'markup_pct'),
+             min_stock = COALESCE(min_stock, 0),
+             updated_at = ?
+         WHERE COALESCE(channel, 'point_forno') = 'point_forno'
+           AND COALESCE(pricing_mode, 'markup_pct') != 'manual'`,
+        [now]
+      ),
+      db.run('UPDATE catalog_sources SET is_active = ?, updated_at = ? WHERE id = ?', [
+        (srcSettingMap.get('sync_source_cesate') ?? 'true') === 'true' ? 1 : 0,
+        now,
+        'pizzorto_cesate',
+      ]),
+      db.run('UPDATE catalog_sources SET is_active = ?, updated_at = ? WHERE id = ?', [
+        (srcSettingMap.get('sync_source_arese') ?? 'true') === 'true' ? 1 : 0,
+        now,
+        'pizzorto_arese',
+      ]),
+      db.run('UPDATE catalog_sources SET is_active = ?, updated_at = ? WHERE id = ?', [
+        (srcSettingMap.get('sync_source_garbagnate') ?? 'true') === 'true' ? 1 : 0,
+        now,
+        'pizzorto_garbagnate',
+      ]),
+    ]);
+  }
+
+  // Seed warehouse user (Magazzino Hub Garbagnate) on existing installations if missing
+  const warehouseCount = await db.first<{ cnt: number }>(
+    "SELECT COUNT(*) as cnt FROM admin_users WHERE role = 'warehouse'"
+  );
+  if ((warehouseCount?.cnt ?? 0) === 0) {
+    const whSeed = DEFAULT_ADMIN_USERS.find((u) => u.role === 'warehouse');
+    if (whSeed) {
+      const hashed = await hashSecretPbkdf2(whSeed.pin);
+      await db.run(
+        `INSERT OR IGNORE INTO admin_users
+          (id, name, pin, pin_hash, pin_salt, pin_algo, pin_updated_at, token_version, role, location_id, is_active, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, 'pbkdf2_sha256', ?, 1, ?, ?, 1, ?, ?)`,
+        [
+          whSeed.id,
+          whSeed.name,
+          `pbkdf2$${whSeed.id}`,
+          hashed.encoded,
+          hashed.salt,
+          now,
+          whSeed.role,
+          whSeed.location_id,
+          now,
+          now,
+        ]
+      );
+    }
+  }
+
   await db.run(
-    'INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES (?, ?, ?)',
-    ['seeded_fase2_v1', 'true', now]
+    `INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES (?, ?, ?), (?, ?, ?), (?, ?, ?), (?, ?, ?), (?, ?, ?)`,
+    [
+      'seeded_fase2_v1',
+      'true',
+      now,
+      'seeded_hardening_v1',
+      'true',
+      now,
+      'seeded_fase3_v1',
+      'true',
+      now,
+      'seeded_fase3_v2',
+      'true',
+      now,
+      'seeded_rbac_v1',
+      'true',
+      now,
+    ]
   );
 
   initializedInMemory = true;
@@ -934,10 +1333,14 @@ export async function getLocationById(db: DbClient, locationId: LocationId): Pro
 
 export async function getPublicSettings(
   db: DbClient,
-  paymentEnv?: PaymentEnv
+  paymentEnv?: PaymentEnv,
+  dropSyncEnv?: DropSyncEnv
 ): Promise<PublicSettings> {
   await ensureSeeded(db);
-  const rows = await db.all<{ key: string; value: string }>('SELECT key, value FROM settings');
+  const [rows, bottega] = await Promise.all([
+    db.all<{ key: string; value: string }>('SELECT key, value FROM settings'),
+    _getBottegaSettings(db, dropSyncEnv),
+  ]);
   const map = new Map(rows.map((r) => [r.key, r.value]));
   return {
     point_name: map.get('point_name') ?? "Pizz'Orto Multi-Point",
@@ -951,6 +1354,7 @@ export async function getPublicSettings(
     sync_source_garbagnate: (map.get('sync_source_garbagnate') ?? 'true') === 'true',
     last_sync_at: map.get('last_sync_at') ?? null,
     lab_report_email: map.get('lab_report_email') ?? '',
+    bottega,
     ...(paymentEnv ? { payment_capabilities: getPaymentCapabilities(paymentEnv) } : {}),
   };
 }
@@ -959,48 +1363,98 @@ export async function verifyAdminUser(
   db: DbClient,
   pin: string,
   envPasscode?: string
-): Promise<AdminSessionUser | null> {
+): Promise<(AdminSessionUser & { token_version: number }) | null> {
   await ensureSeeded(db);
   const trimmed = (pin || '').trim();
-  if (!trimmed) return null;
+  if (!trimmed || trimmed.length > 32) return null;
 
-  const user = await db.first<AdminUserRow>(
-    'SELECT * FROM admin_users WHERE pin = ? AND is_active = 1',
-    [trimmed]
+  const activeUsers = await db.all<
+    AdminUserRow & { pin_hash?: string | null; pin_salt?: string | null; token_version?: number }
+  >(
+    'SELECT id, name, pin, pin_hash, pin_salt, role, location_id, is_active, token_version FROM admin_users WHERE is_active = 1'
   );
-  if (user) {
-    return {
-      id: user.id,
-      name: user.name,
-      role: user.role as AdminRole,
-      location_id: isValidLocationId(user.location_id) ? user.location_id : null,
-    };
+
+  for (const user of activeUsers) {
+    if (user.pin_hash) {
+      const matched = await verifySecretPbkdf2(trimmed, user.pin_hash, user.pin_salt);
+      if (matched) {
+        return {
+          id: user.id,
+          name: user.name,
+          role: user.role as AdminRole,
+          location_id: isValidLocationId(user.location_id) ? user.location_id : null,
+          token_version: Number(user.token_version ?? 1),
+        };
+      }
+    } else if (user.pin && !user.pin.startsWith('pbkdf2$') && timingSafeEqualString(trimmed, user.pin)) {
+      const hashed = await hashSecretPbkdf2(trimmed);
+      await db.run(
+        `UPDATE admin_users
+         SET pin = ?, pin_hash = ?, pin_salt = ?, pin_algo = 'pbkdf2_sha256', pin_updated_at = ?
+         WHERE id = ?`,
+        [`pbkdf2$${user.id}`, hashed.encoded, hashed.salt, nowIso(), user.id]
+      );
+      return {
+        id: user.id,
+        name: user.name,
+        role: user.role as AdminRole,
+        location_id: isValidLocationId(user.location_id) ? user.location_id : null,
+        token_version: Number(user.token_version ?? 1),
+      };
+    }
   }
 
-  if (envPasscode && trimmed === envPasscode.trim()) {
+  const cleanEnvPasscode = cleanPaymentEnvValue(envPasscode);
+  if (cleanEnvPasscode && timingSafeEqualString(trimmed, cleanEnvPasscode)) {
     return {
       id: 'env_super_admin',
       name: 'Amministratore',
       role: 'super_admin',
       location_id: null,
-    };
-  }
-
-  // Fallback check against legacy settings.admin_pin if customized
-  const legacyPin = await db.first<{ value: string }>(
-    'SELECT value FROM settings WHERE key = ?',
-    ['admin_pin']
-  );
-  if (legacyPin?.value && trimmed === legacyPin.value.trim()) {
-    return {
-      id: 'legacy_super_admin',
-      name: 'Amministratore',
-      role: 'super_admin',
-      location_id: null,
+      token_version: 1,
     };
   }
 
   return null;
+}
+
+export async function validateActiveAdminSession(
+  db: DbClient,
+  claims: { sub: string; ver: number; name: string; role: AdminRole; loc: LocationId | null }
+): Promise<AdminSessionUser | null> {
+  await ensureSeeded(db);
+  if (claims.sub === 'env_super_admin') {
+    return {
+      id: claims.sub,
+      name: claims.name,
+      role: claims.role,
+      location_id: claims.loc,
+    };
+  }
+
+  const user = await db.first<{
+    id: string;
+    name: string;
+    role: string;
+    location_id: string | null;
+    is_active: number;
+    token_version: number;
+  }>(
+    'SELECT id, name, role, location_id, is_active, token_version FROM admin_users WHERE id = ? AND is_active = 1',
+    [claims.sub]
+  );
+
+  if (!user) return null;
+  if (Number(user.token_version ?? 1) !== Number(claims.ver ?? 1)) {
+    return null;
+  }
+
+  return {
+    id: user.id,
+    name: user.name,
+    role: user.role as AdminRole,
+    location_id: isValidLocationId(user.location_id) ? user.location_id : null,
+  };
 }
 
 export async function verifyAdminPin(db: DbClient, pin: string): Promise<boolean> {
@@ -1014,17 +1468,38 @@ export async function getAdminUsers(
 ): Promise<AdminUserRow[]> {
   await ensureSeeded(db);
   if (actor.role !== 'super_admin' && actor.role !== 'manager') {
-    throw new Error('Permesso negato: accesso riservato a Super Admin o Manager.');
+    throw new AppError('Permesso negato: accesso riservato a Super Admin o Manager.', 403);
   }
-  return db.all<AdminUserRow>(
-    `SELECT * FROM admin_users
+  const whereClause =
+    actor.role === 'manager' ? "WHERE role = 'staff' AND location_id = ?" : '';
+  const params = actor.role === 'manager' ? [actor.location_id || 'cesate'] : [];
+  const rows = await db.all<{
+    id: string;
+    name: string;
+    role: AdminRole;
+    location_id: LocationId | null;
+    is_active: number;
+    pin_updated_at: string | null;
+    token_version: number;
+    created_at: string;
+    updated_at: string;
+  }>(
+    `SELECT id, name, role, location_id, is_active, pin_updated_at, token_version, created_at, updated_at
+     FROM admin_users
+     ${whereClause}
      ORDER BY CASE role
        WHEN 'super_admin' THEN 0
        WHEN 'manager' THEN 1
-       WHEN 'staff' THEN 2
-       ELSE 3
-     END, location_id ASC, name ASC`
+       WHEN 'warehouse' THEN 2
+       WHEN 'staff' THEN 3
+       ELSE 4
+     END, location_id ASC, name ASC`,
+    params
   );
+  return rows.map((u) => ({
+    ...u,
+    pin_configured: true,
+  }));
 }
 
 export async function upsertAdminUser(
@@ -1033,7 +1508,7 @@ export async function upsertAdminUser(
   input: {
     id?: string;
     name: string;
-    pin: string;
+    pin?: string;
     role: AdminRole;
     location_id?: LocationId | null;
     is_active?: boolean;
@@ -1041,62 +1516,165 @@ export async function upsertAdminUser(
 ): Promise<AdminUserRow[]> {
   await ensureSeeded(db);
   if (actor.role !== 'super_admin' && actor.role !== 'manager') {
-    throw new Error('Permesso negato: solo Super Admin e Manager possono gestire le utenze.');
+    throw new AppError('Permesso negato: solo Super Admin e Manager possono gestire le utenze.', 403);
   }
 
   const name = (input.name || '').trim();
   const pin = (input.pin || '').trim();
-  if (name.length < 2) throw new Error('Inserisci il nome dell’utenza (almeno 2 caratteri).');
-  if (!/^\d{4,12}$/.test(pin)) {
-    throw new Error('Il PIN deve contenere da 4 a 12 cifre numeriche.');
+  if (name.length < 2 || name.length > 80 || hasDisallowedControlChars(name)) {
+    throw new AppError('Inserisci il nome dell’utenza (2-80 caratteri validi).', 400);
   }
 
   const role: AdminRole = input.role;
-  if (!['super_admin', 'manager', 'staff', 'lab'].includes(role)) {
-    throw new Error('Ruolo non valido.');
+  if (!['super_admin', 'manager', 'warehouse', 'staff', 'lab'].includes(role)) {
+    throw new AppError('Ruolo non valido.', 400);
   }
 
-  if (actor.role === 'manager' && role === 'super_admin') {
-    throw new Error('Solo il Super Admin può creare o promuovere un altro Super Admin.');
+  if (actor.role === 'manager') {
+    if (role !== 'staff') {
+      throw new AppError(
+        'Permesso negato: il Manager può creare o modificare esclusivamente utenze Dipendente della propria sede.',
+        403
+      );
+    }
+    if (input.location_id && actor.location_id && input.location_id !== actor.location_id) {
+      throw new AppError('Permesso negato: puoi gestire utenze solo per la tua sede.', 403);
+    }
   }
 
   let locationId: LocationId | null = null;
-  if (role === 'manager' || role === 'staff') {
-    if (!isValidLocationId(input.location_id)) {
-      throw new Error('Seleziona una sede valida (Cesate, Garbagnate o Arese) per Manager/Dipendente.');
+  if (role === 'warehouse') {
+    if (input.location_id && input.location_id !== 'garbagnate') {
+      throw new AppError(
+        'Il ruolo Magazzino Hub è vincolato esclusivamente alla sede di Garbagnate.',
+        400
+      );
     }
-    locationId = input.location_id;
+    locationId = 'garbagnate';
+  } else if (role === 'manager' || role === 'staff') {
+    const resolvedLoc =
+      actor.role === 'manager' && actor.location_id ? actor.location_id : input.location_id;
+    if (!isValidLocationId(resolvedLoc)) {
+      throw new AppError(
+        'Seleziona una sede valida (Cesate, Garbagnate o Arese) per Manager/Dipendente.',
+        400
+      );
+    }
+    locationId = resolvedLoc;
   }
 
-  const existingByPin = await db.first<AdminUserRow>(
-    'SELECT * FROM admin_users WHERE pin = ?',
-    [pin]
-  );
-  if (existingByPin && existingByPin.id !== input.id) {
-    throw new Error(`Il PIN inserito è già assegnato a "${existingByPin.name}". Scegli un PIN univoco.`);
+  if (!input.id && !pin) {
+    throw new AppError('Inserisci il PIN per la nuova utenza (4-12 cifre numeriche).', 400);
+  }
+
+  let hashedPin: { encoded: string; salt: string; hash: string } | null = null;
+  if (pin) {
+    if (!/^\d{4,12}$/.test(pin)) {
+      throw new AppError('Il PIN deve contenere da 4 a 12 cifre numeriche.', 400);
+    }
+
+    const otherUsers = await db.all<{
+      id: string;
+      name: string;
+      pin: string;
+      pin_hash?: string | null;
+      pin_salt?: string | null;
+    }>('SELECT id, name, pin, pin_hash, pin_salt FROM admin_users');
+    for (const other of otherUsers) {
+      if (other.id === input.id) continue;
+      const matchesExisting = other.pin_hash
+        ? await verifySecretPbkdf2(pin, other.pin_hash, other.pin_salt)
+        : !other.pin.startsWith('pbkdf2$') && timingSafeEqualString(pin, other.pin);
+      if (matchesExisting) {
+        throw new AppError(
+          `Il PIN inserito è già assegnato a "${other.name}". Scegli un PIN univoco.`,
+          400
+        );
+      }
+    }
+    hashedPin = await hashSecretPbkdf2(pin);
   }
 
   const now = nowIso();
   const isActive = input.is_active === false ? 0 : 1;
 
   if (input.id) {
-    const existing = await db.first<AdminUserRow>('SELECT * FROM admin_users WHERE id = ?', [input.id]);
-    if (!existing) throw new Error('Utenza non trovata.');
-    if (actor.role === 'manager' && existing.role === 'super_admin') {
-      throw new Error('Non puoi modificare l’utenza Super Admin.');
+    const existing = await db.first<{
+      id: string;
+      role: AdminRole;
+      location_id: LocationId | null;
+      token_version?: number;
+    }>('SELECT id, role, location_id, token_version FROM admin_users WHERE id = ?', [input.id]);
+    if (!existing) throw new AppError('Utenza non trovata.', 404);
+    if (actor.role === 'manager') {
+      if (existing.role !== 'staff' || existing.location_id !== actor.location_id) {
+        throw new AppError(
+          'Permesso negato: puoi modificare esclusivamente i dipendenti della tua sede.',
+          403
+        );
+      }
     }
-    await db.run(
-      `UPDATE admin_users
-       SET name = ?, pin = ?, role = ?, location_id = ?, is_active = ?, updated_at = ?
-       WHERE id = ?`,
-      [name, pin, role, locationId, isActive, now, input.id]
-    );
+
+    if (hashedPin) {
+      await db.run(
+        `UPDATE admin_users
+         SET name = ?,
+             pin = ?,
+             pin_hash = ?,
+             pin_salt = ?,
+             pin_algo = 'pbkdf2_sha256',
+             pin_updated_at = ?,
+             token_version = COALESCE(token_version, 1) + 1,
+             role = ?,
+             location_id = ?,
+             is_active = ?,
+             updated_at = ?
+         WHERE id = ?`,
+        [
+          name,
+          `pbkdf2$${existing.id}`,
+          hashedPin.encoded,
+          hashedPin.salt,
+          now,
+          role,
+          locationId,
+          isActive,
+          now,
+          input.id,
+        ]
+      );
+    } else {
+      await db.run(
+        `UPDATE admin_users
+         SET name = ?,
+             role = ?,
+             location_id = ?,
+             is_active = ?,
+             token_version = COALESCE(token_version, 1) + 1,
+             updated_at = ?
+         WHERE id = ?`,
+        [name, role, locationId, isActive, now, input.id]
+      );
+    }
   } else {
     const id = `usr_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
     await db.run(
-      `INSERT INTO admin_users (id, name, pin, role, location_id, is_active, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-      [id, name, pin, role, locationId, isActive, now, now]
+      `INSERT INTO admin_users
+        (id, name, pin, pin_hash, pin_salt, pin_algo, pin_updated_at, token_version, role, location_id, is_active, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, 'pbkdf2_sha256', ?, 1, ?, ?, ?, ?, ?)`,
+      [
+        id,
+        name,
+        `pbkdf2$${id}`,
+        hashedPin!.encoded,
+        hashedPin!.salt,
+        now,
+        role,
+        locationId,
+        isActive,
+        now,
+        now,
+      ]
     );
   }
 
@@ -1110,15 +1688,26 @@ export async function deleteAdminUser(
 ): Promise<AdminUserRow[]> {
   await ensureSeeded(db);
   if (actor.role !== 'super_admin' && actor.role !== 'manager') {
-    throw new Error('Permesso negato.');
+    throw new AppError('Permesso negato.', 403);
   }
-  const target = await db.first<AdminUserRow>('SELECT * FROM admin_users WHERE id = ?', [userId]);
-  if (!target) throw new Error('Utenza non trovata.');
+  const target = await db.first<{ id: string; role: AdminRole; location_id: LocationId | null }>(
+    'SELECT id, role, location_id FROM admin_users WHERE id = ?',
+    [userId]
+  );
+  if (!target) throw new AppError('Utenza non trovata.', 404);
   if (target.role === 'super_admin') {
-    throw new Error('L’utenza Super Admin non può essere eliminata.');
+    throw new AppError('L’utenza Super Admin non può essere eliminata.', 403);
+  }
+  if (actor.role === 'manager') {
+    if (target.role !== 'staff' || target.location_id !== actor.location_id) {
+      throw new AppError(
+        'Permesso negato: puoi eliminare esclusivamente dipendenti della tua sede.',
+        403
+      );
+    }
   }
   if (target.id === actor.id) {
-    throw new Error('Non puoi eliminare la tua stessa utenza attiva.');
+    throw new AppError('Non puoi eliminare la tua stessa utenza attiva.', 400);
   }
   await db.run('DELETE FROM admin_users WHERE id = ?', [userId]);
   return getAdminUsers(db, actor);
@@ -1130,13 +1719,34 @@ export async function syncMenuFromPizzorto(
 ): Promise<SyncLogRow> {
   await ensureMultisedeSchema(db);
 
-  const settingsRows = await db.all<{ key: string; value: string }>(
-    "SELECT key, value FROM settings WHERE key IN ('sync_source_cesate', 'sync_source_arese', 'sync_source_garbagnate')"
-  );
+  const [settingsRows, catalogSourceRows] = await Promise.all([
+    db.all<{ key: string; value: string }>(
+      "SELECT key, value FROM settings WHERE key IN ('sync_source_cesate', 'sync_source_arese', 'sync_source_garbagnate')"
+    ),
+    db.all<{
+      id: string;
+      is_active: number;
+      markup_pct: number;
+      enabled_cesate: number;
+      enabled_garbagnate: number;
+      enabled_arese: number;
+    }>("SELECT id, is_active, markup_pct, enabled_cesate, enabled_garbagnate, enabled_arese FROM catalog_sources WHERE kind = 'pizzorto'"),
+  ]);
   const settingsMap = new Map(settingsRows.map((r) => [r.key, r.value]));
-  const cesateEnabled = (settingsMap.get('sync_source_cesate') ?? 'true') === 'true';
-  const areseEnabled = (settingsMap.get('sync_source_arese') ?? 'true') === 'true';
-  const garbagnateEnabled = (settingsMap.get('sync_source_garbagnate') ?? 'true') === 'true';
+  const catSourceMap = new Map(catalogSourceRows.map((c) => [c.id, c]));
+
+  const cesateEnabled =
+    catSourceMap.has('pizzorto_cesate')
+      ? catSourceMap.get('pizzorto_cesate')!.is_active === 1
+      : (settingsMap.get('sync_source_cesate') ?? 'true') === 'true';
+  const areseEnabled =
+    catSourceMap.has('pizzorto_arese')
+      ? catSourceMap.get('pizzorto_arese')!.is_active === 1
+      : (settingsMap.get('sync_source_arese') ?? 'true') === 'true';
+  const garbagnateEnabled =
+    catSourceMap.has('pizzorto_garbagnate')
+      ? catSourceMap.get('pizzorto_garbagnate')!.is_active === 1
+      : (settingsMap.get('sync_source_garbagnate') ?? 'true') === 'true';
 
   const now = nowIso();
   const added: string[] = [];
@@ -1259,6 +1869,12 @@ export async function syncMenuFromPizzorto(
       getGeneratedProductImage(`cesate__${cSlug}`, entry.name) ??
       getGeneratedProductImage(`arese__${cSlug}`, entry.name);
 
+    const srcMarkupPct = Number(catSourceMap.get(entry.primary_source)?.markup_pct ?? 0);
+    const calcPrice = Math.max(
+      0,
+      Math.round(entry.official_price * (1 + srcMarkupPct / 100) * 100) / 100
+    );
+
     let masterId: string;
 
     if (!existing) {
@@ -1270,14 +1886,14 @@ export async function syncMenuFromPizzorto(
       }
       await db.run(
         `INSERT INTO menu_items
-          (id, name, category, description, price, official_price, canonical_slug, source, source_url, source_presence, owner_location_id, image_url, is_active, manual_override, sync_status, sort_order, last_seen_at, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, 1, 0, 'active', ?, ?, ?, ?)`,
+          (id, name, category, description, price, official_price, canonical_slug, source, source_url, source_presence, owner_location_id, image_url, is_active, manual_override, sync_status, sort_order, pricing_mode, markup_pct, min_stock, last_seen_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, 1, 0, 'active', ?, 'markup_pct', ?, 0, ?, ?, ?)`,
         [
           masterId,
           entry.name,
           entry.category,
           entry.description,
-          entry.official_price,
+          calcPrice,
           entry.official_price,
           cSlug,
           entry.primary_source,
@@ -1285,6 +1901,7 @@ export async function syncMenuFromPizzorto(
           JSON.stringify(presenceList),
           generatedImg,
           entry.sort_order,
+          srcMarkupPct,
           now,
           now,
           now,
@@ -1299,23 +1916,36 @@ export async function syncMenuFromPizzorto(
         (existing.sync_status === 'removed_from_source' || existing.sync_status === 'source_disabled');
 
       const nextImg = generatedImg ?? existing.image_url ?? null;
+      const nextIsActive = existing.manual_override === 1 ? existing.is_active : 1;
 
       await db.run(
         `UPDATE menu_items
-         SET name = ?, category = ?, description = ?, price = ?, official_price = ?, canonical_slug = ?,
-             source_url = ?, source_presence = ?, image_url = ?, is_active = 1, sync_status = 'active',
+         SET name = ?, category = ?, description = ?,
+             price = CASE WHEN COALESCE(pricing_mode, 'markup_pct') = 'manual' THEN price ELSE ? END,
+             official_price = ?,
+             markup_pct = ?,
+             canonical_slug = ?,
+             source = ?,
+             source_url = ?, source_presence = ?, image_url = ?,
+             is_active = ?,
+             sync_status = CASE WHEN ? = 1 AND ? = 0 THEN sync_status ELSE 'active' END,
              sort_order = ?, last_seen_at = ?, updated_at = ?
          WHERE id = ?`,
         [
           entry.name,
           entry.category,
           entry.description,
+          calcPrice,
           entry.official_price,
-          entry.official_price,
+          srcMarkupPct,
           cSlug,
+          entry.primary_source,
           entry.source_url,
           JSON.stringify(presenceList),
           nextImg,
+          nextIsActive,
+          existing.manual_override,
+          nextIsActive,
           entry.sort_order,
           now,
           now,
@@ -1414,6 +2044,19 @@ export async function syncMenuFromPizzorto(
     }
   }
 
+  for (const cfg of sourceConfigs) {
+    if (!cfg.enabled) continue;
+    const countForSource = scrapedByLoc.get(cfg.locId)?.length ?? 0;
+    await db.run(
+      `UPDATE catalog_sources
+       SET product_count = CASE WHEN ? > 0 THEN ? ELSE product_count END,
+           last_synced_at = ?,
+           updated_at = ?
+       WHERE id = ?`,
+      [countForSource, countForSource, now, now, cfg.source]
+    );
+  }
+
   await db.run(
     'INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES (?, ?, ?)',
     ['last_sync_at', now, now]
@@ -1478,72 +2121,105 @@ export async function syncMenuFromPizzorto(
 export async function getMenuItems(
   db: DbClient,
   includeInactive = true,
-  locationId: LocationId | null = null
+  locationId: LocationId | null = null,
+  channelFilter: ProductChannel | 'all' = 'point_forno'
 ): Promise<MenuItem[]> {
   await ensureSeeded(db);
 
-  const [items, locRows] = await Promise.all([
-    db.all<MenuItem>(
-      `SELECT * FROM menu_items
-       ORDER BY CASE WHEN source = 'local' THEN 0 ELSE 1 END, sort_order ASC, name ASC`
-    ),
-    db.all<LocationMenuItemRow>('SELECT * FROM location_menu_items'),
-  ]);
-
-  const locMap = new Map<string, Record<LocationId, LocationMenuConfig>>();
-  for (const row of locRows) {
-    let record = locMap.get(row.menu_item_id);
-    if (!record) {
-      record = {
-        cesate: { is_enabled: false, custom_price: null, manual_override: false },
-        garbagnate: { is_enabled: false, custom_price: null, manual_override: false },
-        arese: { is_enabled: false, custom_price: null, manual_override: false },
-      };
-      locMap.set(row.menu_item_id, record);
-    }
-    if (isValidLocationId(row.location_id)) {
-      record[row.location_id] = {
-        is_enabled: row.is_enabled === 1,
-        custom_price: row.custom_price ?? null,
-        manual_override: row.manual_override === 1,
-      };
-    }
+  if (channelFilter === 'bottega_dropship') {
+    return _getBottegaMenuItems(db, { publicOnly: !includeInactive });
   }
 
+  const sqlFilter =
+    channelFilter === 'point_forno' ? "WHERE COALESCE(channel, 'point_forno') = 'point_forno'" : '';
+
+  const [items, pizzortoSources] = await Promise.all([
+    db.all<MenuItem>(
+      `SELECT * FROM menu_items
+       ${sqlFilter}
+       ORDER BY CASE WHEN source = 'local' THEN 0 ELSE 1 END, sort_order ASC, name ASC`
+    ),
+    db.all<{
+      id: string;
+      is_active: number;
+      enabled_cesate: number;
+      enabled_garbagnate: number;
+      enabled_arese: number;
+    }>("SELECT id, is_active, enabled_cesate, enabled_garbagnate, enabled_arese FROM catalog_sources WHERE kind = 'pizzorto'"),
+  ]);
+
+  const srcMap = new Map(pizzortoSources.map((s) => [s.id, s]));
   const enriched: MenuItem[] = [];
 
   for (const item of items) {
-    const configs: Record<LocationId, LocationMenuConfig> = locMap.get(item.id) ?? {
-      cesate: { is_enabled: item.owner_location_id === 'cesate' || (item.source === 'pizzorto_cesate' && item.is_active === 1), custom_price: null, manual_override: false },
-      garbagnate: { is_enabled: item.owner_location_id === 'garbagnate', custom_price: null, manual_override: false },
-      arese: { is_enabled: item.owner_location_id === 'arese' || (item.source === 'pizzorto_arese' && item.is_active === 1), custom_price: null, manual_override: false },
-    };
-
-    // Exclusive items can only ever be enabled at their owner location
+    let enabledLocations: LocationId[] = [];
     if (item.owner_location_id && isValidLocationId(item.owner_location_id)) {
-      for (const lid of LOCATION_IDS) {
-        if (lid !== item.owner_location_id) {
-          configs[lid] = { is_enabled: false, custom_price: null, manual_override: false };
+      enabledLocations = [item.owner_location_id];
+    } else {
+      let presenceLocs: LocationId[] = [];
+      try {
+        const parsed = JSON.parse(item.source_presence || '[]') as unknown;
+        if (Array.isArray(parsed)) {
+          presenceLocs = parsed.filter((v): v is LocationId => isValidLocationId(String(v)));
+        }
+      } catch {
+        presenceLocs = [];
+      }
+      if (presenceLocs.length === 0 && item.source.startsWith('pizzorto_')) {
+        const fallbackLoc = item.source.replace('pizzorto_', '');
+        if (isValidLocationId(fallbackLoc)) presenceLocs = [fallbackLoc];
+      }
+
+      const locSet = new Set<LocationId>();
+      for (const srcLoc of presenceLocs) {
+        const srcCfg = srcMap.get(`pizzorto_${srcLoc}`);
+        if (!srcCfg) {
+          locSet.add(srcLoc);
+        } else {
+          if (srcCfg.enabled_cesate === 1) locSet.add('cesate');
+          if (srcCfg.enabled_garbagnate === 1) locSet.add('garbagnate');
+          if (srcCfg.enabled_arese === 1) locSet.add('arese');
         }
       }
+      enabledLocations = LOCATION_IDS.filter((lid) => locSet.has(lid));
     }
 
-    const enabledLocations = LOCATION_IDS.filter((lid) => configs[lid].is_enabled);
+    const configs: Record<LocationId, LocationMenuConfig> = {
+      cesate: {
+        is_enabled: enabledLocations.includes('cesate'),
+        custom_price: null,
+        manual_override: item.manual_override === 1,
+      },
+      garbagnate: {
+        is_enabled: enabledLocations.includes('garbagnate'),
+        custom_price: null,
+        manual_override: item.manual_override === 1,
+      },
+      arese: {
+        is_enabled: enabledLocations.includes('arese'),
+        custom_price: null,
+        manual_override: item.manual_override === 1,
+      },
+    };
+
     const officialPrice = item.official_price ?? item.price;
+    const unifiedPrice = item.price;
 
     if (locationId) {
-      // Exclusive item belonging to another location is never visible in this location's view
       if (item.owner_location_id && item.owner_location_id !== locationId) {
         continue;
       }
-      const cfg = configs[locationId];
-      const effectiveActive = item.is_active === 1 && cfg.is_enabled ? 1 : 0;
+      const effectiveActive =
+        item.is_active === 1 && enabledLocations.includes(locationId) ? 1 : 0;
       if (!includeInactive && effectiveActive !== 1) continue;
 
       enriched.push({
         ...item,
-        official_price: officialPrice,
-        price: cfg.custom_price ?? officialPrice,
+        supplier_price: item.channel === BOTTEGA_CHANNEL ? null : item.supplier_price,
+        markup_pct: item.channel === BOTTEGA_CHANNEL ? null : item.markup_pct,
+        official_price: item.channel === BOTTEGA_CHANNEL ? null : officialPrice,
+        price: unifiedPrice,
+        min_stock: Number(item.min_stock ?? 0),
         is_active: effectiveActive,
         location_configs: configs,
         enabled_locations: enabledLocations,
@@ -1554,7 +2230,11 @@ export async function getMenuItems(
 
       enriched.push({
         ...item,
-        official_price: officialPrice,
+        supplier_price: item.channel === BOTTEGA_CHANNEL ? null : item.supplier_price,
+        markup_pct: item.channel === BOTTEGA_CHANNEL ? null : item.markup_pct,
+        official_price: item.channel === BOTTEGA_CHANNEL ? null : officialPrice,
+        price: unifiedPrice,
+        min_stock: Number(item.min_stock ?? 0),
         is_active: effectiveActive,
         location_configs: configs,
         enabled_locations: enabledLocations,
@@ -1783,8 +2463,19 @@ async function sendOrderConfirmationEmail(
   eventType: 'order_confirmed' | 'payment_paid'
 ): Promise<NotificationDeliveryRow | null> {
   if (!order.customer_email) return null;
+  const isBottega = order.channel === BOTTEGA_CHANNEL;
+  const isHomeDelivery = isBottega && order.fulfillment_method === 'home_delivery';
   const itemsText = (order.items || [])
-    .map((i) => `- ${i.quantity}× ${i.item_name} (${i.line_total.toFixed(2)} €)`)
+    .map((i) => {
+      const tag = isBottega
+        ? i.fulfillment_type === 'local_stock'
+          ? ' [Pronta consegna]'
+          : i.batch_week
+          ? ` [Lotto ${i.batch_week}]`
+          : ''
+        : '';
+      return `- ${i.quantity}× ${i.item_name}${tag} (${i.line_total.toFixed(2)} €)`;
+    })
     .join('\n');
   const paymentLine =
     order.payment_status === 'paid'
@@ -1793,8 +2484,30 @@ async function sendOrderConfirmationEmail(
 
   const subject =
     eventType === 'payment_paid'
-      ? `Pagamento confermato · Ordine ${order.order_code} (${location.short_name})`
+      ? `Pagamento confermato · Ordine ${order.order_code} (${isHomeDelivery ? 'Domicilio Garbagnate' : location.short_name})`
       : `Prenotazione confermata · Ordine ${order.order_code} (${location.short_name})`;
+
+  const logisticsLines = isBottega
+    ? isHomeDelivery
+      ? [
+          `Canale: Bottega Tipica (Consegna a domicilio da Centro Garbagnate)`,
+          order.delivery_address ? `Indirizzo di consegna: ${order.delivery_address}` : '',
+          `Spese di spedizione: ${Number(order.delivery_fee ?? 0) > 0 ? `${Number(order.delivery_fee).toFixed(2)} €` : 'Gratis'}`,
+          order.batch_week ? `Lotto fornitore: ${order.batch_week}` : '',
+        ].filter(Boolean)
+      : [
+          `Canale: Bottega Tipica · Ritiro presso ${location.name}`,
+          `Indirizzo Point: ${location.address}`,
+          `Telefono Point: ${location.phone}`,
+          order.batch_week ? `Lotto settimanale: ${order.batch_week}` : '',
+        ].filter(Boolean)
+    : [
+        `Sede di ritiro: ${location.name}`,
+        `Indirizzo: ${location.address}`,
+        `Telefono Point: ${location.phone}`,
+        `Data ritiro: ${formattedDate}`,
+        `Fascia oraria: ${order.pickup_slot}`,
+      ];
 
   const text = [
     `Ciao ${order.customer_name},`,
@@ -1803,17 +2516,15 @@ async function sendOrderConfirmationEmail(
       ? `Il tuo pagamento online per l'ordine ${order.order_code} è stato confermato!`
       : `Il tuo ordine ${order.order_code} è stato registrato.`,
     '',
-    `Sede di ritiro: ${location.name}`,
-    `Indirizzo: ${location.address}`,
-    `Telefono Point: ${location.phone}`,
-    `Data ritiro: ${formattedDate}`,
-    `Fascia oraria: ${order.pickup_slot}`,
+    ...logisticsLines,
     paymentLine,
     '',
     'Riepilogo prodotti:',
     itemsText || '- Prodotti come da riepilogo ordine',
     '',
-    `Mostra il codice ${order.order_code} al banco quando ritiri.`,
+    isHomeDelivery
+      ? `Ti avviseremo appena il collo partirà dal Centro Logistico di Garbagnate (codice ${order.order_code}).`
+      : `Mostra il codice ${order.order_code} al banco quando ritiri.`,
     "A presto da Pizz'Orto!",
   ].join('\n');
 
@@ -1840,13 +2551,14 @@ async function sendOrderConfirmationEmail(
 export async function getBootstrapPayload(
   db: DbClient,
   activeLocationId: LocationId | null = null,
-  paymentEnv?: PaymentEnv
+  env?: PaymentEnv & DropSyncEnv
 ) {
   await ensureSeeded(db);
-  const [settings, locations, menu, hoursByLocation, overridesByLocation] = await Promise.all([
-    getPublicSettings(db, paymentEnv),
+  const [settings, locations, menu, bottegaMenu, hoursByLocation, overridesByLocation] = await Promise.all([
+    getPublicSettings(db, env, env),
     getLocations(db),
-    getMenuItems(db, true, activeLocationId),
+    getMenuItems(db, true, activeLocationId, 'point_forno'),
+    _getBottegaMenuItems(db, { publicOnly: true }),
     getAllLocationsHours(db),
     getAllLocationsOverrides(db),
   ]);
@@ -1862,14 +2574,189 @@ export async function getBootstrapPayload(
     availability_by_location: availabilityByLocation,
     availability: availabilityByLocation[activeLocationId ?? 'cesate'],
     menu,
+    bottega_menu: bottegaMenu,
     hours_by_location: hoursByLocation,
     overrides_by_location: overridesByLocation,
   };
 }
 
+export interface OrderAuthOptions {
+  order_token?: string | null;
+  verify?: string | null;
+  authenticatedCustomerId?: string | null;
+  sessionSecret?: string;
+  trustedWebhook?: boolean;
+}
+
+async function resolveSecretForOrders(db: DbClient, sessionSecret?: string): Promise<string> {
+  return sessionSecret || resolveSessionSecret(db);
+}
+
+async function attachOrderToken(
+  db: DbClient,
+  order: OrderRow,
+  sessionSecret?: string
+): Promise<OrderRow> {
+  const secret = await resolveSecretForOrders(db, sessionSecret);
+  const token = await signOrderAccessToken(secret, order.id, order.order_code);
+  return {
+    ...order,
+    order_token: token,
+    requires_verification: false,
+    verification_unavailable: false,
+  };
+}
+
+export async function isOrderAuthorized(
+  db: DbClient,
+  order: Pick<OrderRow, 'id' | 'order_code' | 'customer_id' | 'customer_phone' | 'customer_email'>,
+  auth?: OrderAuthOptions
+): Promise<boolean> {
+  if (!auth) return false;
+  if (auth.trustedWebhook) return true;
+
+  if (auth.authenticatedCustomerId && order.customer_id && auth.authenticatedCustomerId === order.customer_id) {
+    return true;
+  }
+
+  if (auth.order_token && typeof auth.order_token === 'string') {
+    const secret = await resolveSecretForOrders(db, auth.sessionSecret);
+    const claims = await verifyOrderAccessToken(secret, auth.order_token, order.id, order.order_code);
+    if (claims) return true;
+  }
+
+  if (auth.verify && typeof auth.verify === 'string') {
+    const verify = auth.verify.trim();
+    if (!verify) return false;
+    if (order.customer_email && verify.includes('@')) {
+      return timingSafeEqualString(verify.toLowerCase(), order.customer_email.trim().toLowerCase());
+    }
+    if (order.customer_phone) {
+      const phoneDigits = order.customer_phone.replace(/\D/g, '');
+      const verifyDigits = verify.replace(/\D/g, '');
+      if (phoneDigits.length >= 4 && verifyDigits.length >= 4) {
+        if (phoneDigits === verifyDigits) return true;
+        if (verifyDigits.length === 4 && phoneDigits.endsWith(verifyDigits)) return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+export function maskOrderRow(order: OrderRow): OrderRow {
+  const hasContact = Boolean(order.customer_phone || order.customer_email);
+  return {
+    ...order,
+    customer_id: null,
+    customer_name: maskPersonName(order.customer_name),
+    customer_phone: null,
+    customer_email: null,
+    delivery_address: null,
+    notes: '',
+    payment_reference: null,
+    payment_checkout_url: null,
+    notification_log: '[]',
+    items: [],
+    requires_verification: hasContact,
+    verification_unavailable: !hasContact,
+  };
+}
+
+export async function authorizeAndLookupOrder(
+  db: DbClient,
+  code: string,
+  auth?: OrderAuthOptions
+): Promise<OrderRow | null> {
+  const order = await lookupOrderByCode(db, code);
+  if (!order) return null;
+
+  const authorized = await isOrderAuthorized(db, order, auth);
+  if (!authorized) {
+    if (auth?.verify && auth.verify.trim().length > 0) {
+      throw new AppError(
+        'Verifica intestatario non riuscita. Controlla email o ultime 4 cifre del telefono.',
+        403
+      );
+    }
+    return maskOrderRow(order);
+  }
+
+  return attachOrderToken(db, order, auth?.sessionSecret);
+}
+
+async function resolveOrCreateCustomerForOrder(
+  db: DbClient,
+  params: {
+    authenticatedCustomerId?: string | null;
+    customerName: string;
+    phone: string | null;
+    email: string | null;
+    marketingOptIn: number;
+    now: string;
+  }
+): Promise<string | null> {
+  const { authenticatedCustomerId, customerName, phone, email, marketingOptIn, now } = params;
+  let customerId: string | null = authenticatedCustomerId || null;
+
+  if (customerId) {
+    const authCust = await db.first<CustomerRow>(
+      'SELECT * FROM customers WHERE id = ? AND is_registered = 1',
+      [customerId]
+    );
+    if (!authCust) {
+      throw new AppError('Account cliente non trovato o disabilitato.', 401);
+    }
+    await db.run(
+      'UPDATE customers SET name = ?, phone = COALESCE(?, phone), email = COALESCE(?, email), marketing_opt_in = MAX(marketing_opt_in, ?), updated_at = ? WHERE id = ?',
+      [customerName, phone, email, marketingOptIn, now, customerId]
+    );
+    return customerId;
+  }
+
+  if (email || phone) {
+    const existingGuest = email
+      ? await db.first<CustomerRow>('SELECT * FROM customers WHERE email = ? AND is_registered = 0', [email])
+      : await db.first<CustomerRow>('SELECT * FROM customers WHERE phone = ? AND is_registered = 0', [phone]);
+    if (existingGuest) {
+      await db.run(
+        'UPDATE customers SET name = ?, phone = COALESCE(?, phone), email = COALESCE(?, email), marketing_opt_in = MAX(marketing_opt_in, ?), updated_at = ? WHERE id = ?',
+        [customerName, phone, email, marketingOptIn, now, existingGuest.id]
+      );
+      return existingGuest.id;
+    }
+
+    const registeredMatch = email
+      ? await db.first<{ id: string }>('SELECT id FROM customers WHERE email = ? AND is_registered = 1', [email])
+      : await db.first<{ id: string }>('SELECT id FROM customers WHERE phone = ? AND is_registered = 1', [phone]);
+    if (registeredMatch) {
+      return null;
+    }
+
+    const guestId = `cust_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    await db.run(
+      `INSERT INTO customers (id, name, phone, email, marketing_opt_in, is_registered, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, 0, ?, ?)`,
+      [guestId, customerName, phone, email, marketingOptIn, now, now]
+    );
+    return guestId;
+  }
+
+  const anonId = `cust_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+  await db.run(
+    `INSERT INTO customers (id, name, phone, email, marketing_opt_in, is_registered, created_at, updated_at)
+     VALUES (?, ?, NULL, NULL, 0, 0, ?, ?)`,
+    [anonId, customerName, now, now]
+  );
+  return anonId;
+}
+
 export async function createOrder(
   db: DbClient,
   input: {
+    channel?: ProductChannel;
+    fulfillment_method?: BottegaFulfillmentMethod;
+    delivery_address?: string;
     location_id?: LocationId;
     customer_name: string;
     customer_phone?: string;
@@ -1877,60 +2764,193 @@ export async function createOrder(
     customer_id?: string | null;
     is_guest: boolean;
     marketing_opt_in?: boolean;
-    pickup_date: string;
+    pickup_date?: string;
     pickup_slot?: string;
     notes?: string;
     payment_choice?: PaymentChoice;
-    items: Array<{ menu_item_id: string; quantity: number }>;
+    items: Array<{ menu_item_id: string; variant_id?: string | null; quantity: number }>;
   },
-  notifEnv?: NotificationEnv
+  notifEnv?: NotificationEnv,
+  options?: {
+    authenticatedCustomerId?: string | null;
+    sessionSecret?: string;
+    referenceDate?: Date;
+  }
 ): Promise<OrderRow> {
   await ensureSeeded(db);
 
+  const requestedCustomerId =
+    typeof input.customer_id === 'string' ? input.customer_id.trim() : '';
+  if (requestedCustomerId) {
+    if (!options?.authenticatedCustomerId || options.authenticatedCustomerId !== requestedCustomerId) {
+      throw new AppError('Sessione cliente non valida o scaduta.', 401);
+    }
+  }
+
+  const customerName = (input.customer_name || '').trim();
+  if (customerName.length < 2 || customerName.length > 100 || hasDisallowedControlChars(customerName)) {
+    throw new AppError('Il nome deve avere tra 2 e 100 caratteri validi.', 400);
+  }
+
+  const rawPhone = (input.customer_phone || '').trim();
+  if (rawPhone) {
+    if (rawPhone.length > 30 || !/^[+0-9\s\-().]{5,30}$/.test(rawPhone)) {
+      throw new AppError('Numero di telefono non valido.', 400);
+    }
+  }
+  const phone = rawPhone || null;
+
+  const rawEmail = (input.customer_email || '').trim().toLowerCase();
+  if (rawEmail && !isValidEmailAddress(rawEmail)) {
+    throw new AppError('Indirizzo email non valido.', 400);
+  }
+  const email = rawEmail || null;
+
+  const notes = (input.notes || '').trim();
+  if (notes.length > 500 || hasDisallowedControlChars(notes, true)) {
+    throw new AppError('Le note ordine possono contenere al massimo 500 caratteri validi.', 400);
+  }
+
+  if (!Array.isArray(input.items) || input.items.length === 0) {
+    throw new AppError('Seleziona almeno un prodotto prima di confermare.', 400);
+  }
+  if (input.items.length > 50) {
+    throw new AppError('Troppi articoli diversi in un unico ordine (massimo 50).', 400);
+  }
+
+  const itemIds = Array.from(
+    new Set(
+      input.items
+        .map((it) => (typeof it?.menu_item_id === 'string' ? it.menu_item_id.trim() : ''))
+        .filter(Boolean)
+    )
+  );
+  if (itemIds.length === 0) {
+    throw new AppError('Identificativo prodotto non valido.', 400);
+  }
+
+  // Isolamento rigoroso canali: mai mescolare Menu Forno e Bottega Tipica nello stesso ordine
+  const ph = itemIds.map(() => '?').join(', ');
+  const itemChannelRows = await db.all<{ id: string; channel: string }>(
+    `SELECT id, COALESCE(channel, 'point_forno') as channel FROM menu_items WHERE id IN (${ph})`,
+    itemIds
+  );
+  const foundChannels = new Set(itemChannelRows.map((r) => r.channel));
+  if (foundChannels.size > 1) {
+    throw new AppError(
+      'Carrello misto non consentito: completa separatamente l’ordine Menu Forno e l’ordine Bottega Tipica.',
+      400
+    );
+  }
+  const detectedChannel: ProductChannel = foundChannels.has(BOTTEGA_CHANNEL)
+    ? BOTTEGA_CHANNEL
+    : input.channel === BOTTEGA_CHANNEL
+    ? BOTTEGA_CHANNEL
+    : 'point_forno';
+
+  if (foundChannels.size === 1 && input.channel && !foundChannels.has(input.channel)) {
+    throw new AppError(
+      'Canale ordine non coerente con i prodotti selezionati.',
+      400
+    );
+  }
+
+  const now = nowIso();
+  const marketingOptIn = input.marketing_opt_in ? 1 : 0;
+
+  if (detectedChannel === BOTTEGA_CHANNEL) {
+    const [locations, customerId] = await Promise.all([
+      getLocations(db),
+      resolveOrCreateCustomerForOrder(db, {
+        authenticatedCustomerId: options?.authenticatedCustomerId,
+        customerName,
+        phone,
+        email,
+        marketingOptIn,
+        now,
+      }),
+    ]);
+
+    let fulfillmentMethod = input.fulfillment_method;
+    if (!fulfillmentMethod && isValidLocationId(input.location_id)) {
+      fulfillmentMethod = `pickup_${input.location_id}` as BottegaFulfillmentMethod;
+    }
+
+    const bottegaRes = await createBottegaOrder(
+      db,
+      {
+        fulfillment_method: fulfillmentMethod,
+        delivery_address: input.delivery_address,
+        customer_name: customerName,
+        customer_phone: rawPhone,
+        customer_email: rawEmail,
+        customer_id: customerId,
+        is_guest: input.is_guest,
+        marketing_opt_in: input.marketing_opt_in,
+        notes,
+        items: input.items,
+      },
+      customerId,
+      Boolean(options?.authenticatedCustomerId),
+      locations,
+      options?.referenceDate
+    );
+
+    return attachOrderToken(db, bottegaRes.order, options?.sessionSecret);
+  }
+
+  // Canale Menu Forno (comportamento originale intatto)
   const locationId: LocationId = isValidLocationId(input.location_id)
     ? input.location_id
     : 'cesate';
   const location = await getLocationById(db, locationId);
 
-  const customerName = (input.customer_name || '').trim();
-  if (customerName.length < 2) {
-    throw new Error('Il nome è obbligatorio (almeno 2 caratteri).');
+  if (!isValidIsoDate(input.pickup_date || '')) {
+    throw new AppError('Data di ritiro non valida.', 400);
   }
+  const pickupDateStr = input.pickup_date!;
 
-  if (!Array.isArray(input.items) || input.items.length === 0) {
-    throw new Error('Seleziona almeno un prodotto prima di confermare.');
+  const rawPickupSlot = (input.pickup_slot || '').trim();
+  if (rawPickupSlot.length > 80 || hasDisallowedControlChars(rawPickupSlot)) {
+    throw new AppError('Fascia oraria di ritiro non valida.', 400);
   }
 
   // Server-side enforcement of 18:00 cut-off + selected location's opening calendar
   const availability = await getAvailableDates(db, locationId, 30);
-  const validDate = availability.available_dates.find((d) => d.date === input.pickup_date);
+  const validDate = availability.available_dates.find((d) => d.date === pickupDateStr);
   if (!validDate) {
-    throw new Error(
+    throw new AppError(
       availability.is_after_cutoff
         ? `Ordini per domani chiusi dopo le ${availability.cutoff_hour}:00 o sede ${location.short_name} chiusa in quella data. Scegli una delle date disponibili.`
-        : `La data selezionata non è disponibile per il ritiro presso ${location.name}.`
+        : `La data selezionata non è disponibile per il ritiro presso ${location.name}.`,
+      400
     );
   }
 
-  const locationMenu = await getMenuItems(db, true, locationId);
+  const locationMenu = await getMenuItems(db, true, locationId, 'point_forno');
   const menuById = new Map(locationMenu.map((m) => [m.id, m]));
 
   const resolvedItems: OrderItemRow[] = [];
   let totalAmount = 0;
 
   for (const reqItem of input.items) {
-    const qty = Math.floor(Number(reqItem.quantity));
-    if (!Number.isFinite(qty) || qty <= 0) continue;
+    if (!reqItem || typeof reqItem.menu_item_id !== 'string' || !reqItem.menu_item_id.trim()) {
+      throw new AppError('Identificativo prodotto non valido.', 400);
+    }
+    const rawQty = Number(reqItem.quantity);
+    if (!Number.isFinite(rawQty) || !Number.isInteger(rawQty) || rawQty < 1 || rawQty > 200) {
+      throw new AppError('Quantità prodotto non valida (consentito intero tra 1 e 200).', 400);
+    }
 
-    const product = menuById.get(reqItem.menu_item_id);
+    const product = menuById.get(reqItem.menu_item_id.trim());
     if (!product) {
-      throw new Error(`Prodotto non ordinabile presso ${location.short_name}.`);
+      throw new AppError(`Prodotto non ordinabile presso ${location.short_name}.`, 400);
     }
     if (product.is_active !== 1) {
-      throw new Error(`Il prodotto "${product.name}" non è ordinabile presso ${location.short_name}.`);
+      throw new AppError(`Il prodotto "${product.name}" non è ordinabile presso ${location.short_name}.`, 400);
     }
 
-    const lineTotal = Math.round(product.price * qty * 100) / 100;
+    const lineTotal = Math.round(product.price * rawQty * 100) / 100;
     totalAmount = Math.round((totalAmount + lineTotal) * 100) / 100;
 
     resolvedItems.push({
@@ -1940,14 +2960,17 @@ export async function createOrder(
       item_name: product.name,
       category: product.category,
       source: product.source,
-      quantity: qty,
+      quantity: rawQty,
       unit_price: product.price,
       line_total: lineTotal,
     });
   }
 
   if (resolvedItems.length === 0) {
-    throw new Error('Nessun prodotto valido nel carrello.');
+    throw new AppError('Nessun prodotto valido nel carrello.', 400);
+  }
+  if (totalAmount > 5000) {
+    throw new AppError('Importo totale ordine oltre il limite consentito online (5.000 €).', 400);
   }
 
   const settings = await getPublicSettings(db);
@@ -1957,38 +2980,14 @@ export async function createOrder(
   const paymentStatus: PaymentStatus =
     paymentRequired || wantsOnlineUnderThreshold ? 'awaiting_payment' : 'pay_on_pickup';
 
-  const now = nowIso();
-  const phone = (input.customer_phone || '').trim() || null;
-  const email = (input.customer_email || '').trim().toLowerCase() || null;
-  const marketingOptIn = input.marketing_opt_in ? 1 : 0;
-
-  let customerId = input.customer_id || null;
-  if (!customerId && (email || phone)) {
-    const existingCust = email
-      ? await db.first<CustomerRow>('SELECT * FROM customers WHERE email = ?', [email])
-      : await db.first<CustomerRow>('SELECT * FROM customers WHERE phone = ?', [phone]);
-    if (existingCust) {
-      customerId = existingCust.id;
-      await db.run(
-        'UPDATE customers SET name = ?, phone = COALESCE(?, phone), email = COALESCE(?, email), marketing_opt_in = MAX(marketing_opt_in, ?), updated_at = ? WHERE id = ?',
-        [customerName, phone, email, marketingOptIn, now, existingCust.id]
-      );
-    } else {
-      customerId = `cust_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-      await db.run(
-        `INSERT INTO customers (id, name, phone, email, marketing_opt_in, is_registered, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-        [customerId, customerName, phone, email, marketingOptIn, input.is_guest ? 0 : 1, now, now]
-      );
-    }
-  } else if (!customerId) {
-    customerId = `cust_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-    await db.run(
-      `INSERT INTO customers (id, name, phone, email, marketing_opt_in, is_registered, created_at, updated_at)
-       VALUES (?, ?, NULL, NULL, 0, 0, ?, ?)`,
-      [customerId, customerName, now, now]
-    );
-  }
+  const customerId = await resolveOrCreateCustomerForOrder(db, {
+    authenticatedCustomerId: options?.authenticatedCustomerId,
+    customerName,
+    phone,
+    email,
+    marketingOptIn,
+    now,
+  });
 
   const orderId = `ord_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
   let orderCode = '';
@@ -2031,7 +3030,7 @@ export async function createOrder(
     });
   }
 
-  const pickupSlot = (input.pickup_slot || validDate.pickup_slots[0] || validDate.hours_summary).trim();
+  const pickupSlot = (rawPickupSlot || validDate.pickup_slots[0] || validDate.hours_summary).trim();
 
   await db.run(
     `INSERT INTO orders
@@ -2045,11 +3044,11 @@ export async function createOrder(
       customerName,
       phone,
       email,
-      input.is_guest ? 1 : 0,
+      options?.authenticatedCustomerId ? 0 : 1,
       marketingOptIn,
-      input.pickup_date,
+      input.pickup_date!,
       pickupSlot,
-      (input.notes || '').trim(),
+      notes,
       totalAmount,
       paymentRequired,
       paymentStatus,
@@ -2090,11 +3089,11 @@ export async function createOrder(
     customer_name: customerName,
     customer_phone: phone,
     customer_email: email,
-    is_guest: input.is_guest ? 1 : 0,
+    is_guest: options?.authenticatedCustomerId ? 0 : 1,
     marketing_opt_in: marketingOptIn,
-    pickup_date: input.pickup_date,
+    pickup_date: pickupDateStr,
     pickup_slot: pickupSlot,
-    notes: (input.notes || '').trim(),
+    notes,
     total_amount: totalAmount,
     payment_required: paymentRequired,
     payment_status: paymentStatus,
@@ -2141,7 +3140,7 @@ export async function createOrder(
     }
   }
 
-  return createdOrder;
+  return attachOrderToken(db, createdOrder, options?.sessionSecret);
 }
 
 export async function initiateOrderPayment(
@@ -2151,6 +3150,7 @@ export async function initiateOrderPayment(
     order_code: string;
     provider: PaymentProvider;
     origin: string;
+    auth?: OrderAuthOptions;
   }
 ): Promise<{
   order: OrderRow;
@@ -2161,16 +3161,72 @@ export async function initiateOrderPayment(
   await ensureSeeded(db);
   const order = await lookupOrderByCode(db, input.order_code);
   if (!order) {
-    throw new Error('Ordine non trovato.');
+    throw new AppError('Ordine non trovato.', 404);
+  }
+  const authorized = await isOrderAuthorized(db, order, input.auth);
+  if (!authorized) {
+    throw new AppError('Autorizzazione ordine richiesta per avviare il pagamento.', 403);
   }
   if (order.status === 'cancelled') {
-    throw new Error('Ordine annullato: non è più pagabile.');
+    throw new AppError('Ordine annullato: non è più pagabile.', 400);
   }
   if (order.payment_status === 'paid') {
-    throw new Error('Questo ordine risulta già pagato online.');
+    throw new AppError('Questo ordine risulta già pagato online.', 400);
   }
 
-  const session = await createCheckoutForOrder(paymentEnv, order, input.provider, input.origin);
+  const expectedCents = Math.round(Number(order.total_amount) * 100);
+  const existingTxs = await db.all<PaymentTransactionRow>(
+    'SELECT * FROM payment_transactions WHERE order_id = ? ORDER BY created_at DESC',
+    [order.id]
+  );
+
+  const nowMs = Date.now();
+  const reusableTx = existingTxs.find((tx) => {
+    if (tx.provider !== input.provider || tx.status !== 'created' || !tx.checkout_url) return false;
+    if (tx.amount_cents !== expectedCents) return false;
+    const ageMs = nowMs - Date.parse(tx.created_at);
+    return Number.isFinite(ageMs) && ageMs >= 0 && ageMs < 10 * 60 * 1000;
+  });
+
+  if (reusableTx && reusableTx.checkout_url) {
+    const withToken = await attachOrderToken(db, order, input.auth?.sessionSecret);
+    return {
+      order: withToken,
+      provider: reusableTx.provider,
+      session_id: reusableTx.provider_session_id,
+      checkout_url: reusableTx.checkout_url,
+    };
+  }
+
+  if (existingTxs.length >= 10) {
+    throw new AppError(
+      'Limite massimo di sessioni di pagamento raggiunto per questo ordine.',
+      429,
+      900
+    );
+  }
+
+  const recentAttempts = existingTxs.filter((tx) => {
+    const ageMs = nowMs - Date.parse(tx.created_at);
+    return Number.isFinite(ageMs) && ageMs >= 0 && ageMs < 15 * 60 * 1000;
+  });
+  if (recentAttempts.length >= 5) {
+    throw new AppError(
+      'Troppi tentativi di avvio pagamento per questo ordine. Riprova tra qualche minuto.',
+      429,
+      300
+    );
+  }
+
+  const secret = await resolveSecretForOrders(db, input.auth?.sessionSecret);
+  const orderToken = await signOrderAccessToken(secret, order.id, order.order_code);
+  const session = await createCheckoutForOrder(
+    paymentEnv,
+    order,
+    input.provider,
+    input.origin,
+    orderToken
+  );
   const now = nowIso();
   const txId = `ptx_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
 
@@ -2199,9 +3255,9 @@ export async function initiateOrderPayment(
     [session.provider, session.checkout_url, now, order.id]
   );
 
-  const updated = await lookupOrderByCode(db, order.order_code);
+  const updated = (await lookupOrderByCode(db, order.order_code)) || order;
   return {
-    order: updated || order,
+    order: await attachOrderToken(db, updated, secret),
     provider: session.provider,
     session_id: session.session_id,
     checkout_url: session.checkout_url,
@@ -2233,16 +3289,17 @@ export async function markOrderPaid(
     ]);
   }
   if (!rawOrder) {
-    throw new Error('Ordine associato al pagamento non trovato.');
+    throw new AppError('Ordine associato al pagamento non trovato.', 404);
   }
 
   const expectedCents = Math.round(Number(rawOrder.total_amount) * 100);
   if (input.currency && input.currency.toUpperCase() !== 'EUR') {
-    throw new Error(`Valuta non valida (${input.currency}): atteso EUR.`);
+    throw new AppError(`Valuta non valida (${input.currency}): atteso EUR.`, 400);
   }
   if (typeof input.amountCents === 'number' && input.amountCents > 0 && input.amountCents !== expectedCents) {
-    throw new Error(
-      `Importo pagamento (${input.amountCents}c) non corrispondente al totale ordine (${expectedCents}c).`
+    throw new AppError(
+      `Importo pagamento (${input.amountCents}c) non corrispondente al totale ordine (${expectedCents}c).`,
+      400
     );
   }
 
@@ -2310,6 +3367,10 @@ export async function markOrderPaid(
       [input.provider, paymentRef, now, JSON.stringify(logs), now, rawOrder.id]
     );
 
+    if (rawOrder.channel === BOTTEGA_CHANNEL) {
+      await finalizeBottegaOrderOnPaid(db, rawOrder);
+    }
+
     const enriched = await lookupOrderByCode(db, rawOrder.order_code);
     if (enriched && enriched.customer_email) {
       const location = await getLocationById(db, enriched.location_id);
@@ -2356,14 +3417,25 @@ export async function verifyOrderPayment(
     order_code: string;
     provider?: PaymentProvider;
     session_id?: string;
+    auth?: OrderAuthOptions;
   }
 ): Promise<{ order: OrderRow; verified: boolean; already_paid: boolean; status: string }> {
   await ensureSeeded(db);
   const order = await lookupOrderByCode(db, input.order_code);
-  if (!order) throw new Error('Ordine non trovato.');
+  if (!order) throw new AppError('Ordine non trovato.', 404);
+
+  const authorized = await isOrderAuthorized(db, order, input.auth);
+  if (!authorized) {
+    throw new AppError('Autorizzazione ordine richiesta per verificare il pagamento.', 403);
+  }
 
   if (order.payment_status === 'paid') {
-    return { order, verified: true, already_paid: true, status: 'paid' };
+    return {
+      order: await attachOrderToken(db, order, input.auth?.sessionSecret),
+      verified: true,
+      already_paid: true,
+      status: 'paid',
+    };
   }
 
   let tx: PaymentTransactionRow | null = null;
@@ -2383,12 +3455,17 @@ export async function verifyOrderPayment(
   const provider = (input.provider || tx?.provider || order.payment_provider) as PaymentProvider | null;
   const sessionId = input.session_id || tx?.provider_session_id;
   if (!provider || !sessionId) {
-    return { order, verified: false, already_paid: false, status: order.payment_status };
+    return {
+      order: await attachOrderToken(db, order, input.auth?.sessionSecret),
+      verified: false,
+      already_paid: false,
+      status: order.payment_status,
+    };
   }
 
   if (provider === 'demo') {
     return {
-      order,
+      order: await attachOrderToken(db, order, input.auth?.sessionSecret),
       verified: false,
       already_paid: false,
       status: tx?.status || 'created',
@@ -2405,7 +3482,12 @@ export async function verifyOrderPayment(
       amountCents: verifiedRes.amount_cents,
       currency: verifiedRes.currency,
     });
-    return { order: paidOrder, verified: true, already_paid: false, status: 'paid' };
+    return {
+      order: await attachOrderToken(db, paidOrder, input.auth?.sessionSecret),
+      verified: true,
+      already_paid: false,
+      status: 'paid',
+    };
   }
 
   if (verifiedRes.status === 'expired' || verifiedRes.status === 'failed') {
@@ -2415,30 +3497,41 @@ export async function verifyOrderPayment(
     );
   }
 
-  return { order, verified: false, already_paid: false, status: verifiedRes.status };
+  return {
+    order: await attachOrderToken(db, order, input.auth?.sessionSecret),
+    verified: false,
+    already_paid: false,
+    status: verifiedRes.status,
+  };
 }
 
 export async function completeDemoPayment(
   db: DbClient,
   paymentEnv: PaymentEnv,
   notifEnv: NotificationEnv | undefined,
-  input: { order_code: string; session_id: string }
+  input: { order_code: string; session_id: string; auth?: OrderAuthOptions }
 ): Promise<OrderRow> {
   await ensureSeeded(db);
-  if ((paymentEnv.PAYMENT_DEMO_MODE || '').trim().toLowerCase() !== 'true') {
-    throw new Error('Modalità test pagamenti non attiva.');
+  if (cleanPaymentEnvValue(paymentEnv.PAYMENT_DEMO_MODE).toLowerCase() !== 'true') {
+    throw new AppError('Modalità test pagamenti non attiva.', 400);
   }
   const order = await lookupOrderByCode(db, input.order_code);
-  if (!order) throw new Error('Ordine non trovato.');
+  if (!order) throw new AppError('Ordine non trovato.', 404);
+
+  const authorized = await isOrderAuthorized(db, order, input.auth);
+  if (!authorized) {
+    throw new AppError('Autorizzazione ordine richiesta per completare il pagamento demo.', 403);
+  }
+
   const tx = await db.first<PaymentTransactionRow>(
     "SELECT * FROM payment_transactions WHERE order_id = ? AND provider = 'demo' AND provider_session_id = ?",
     [order.id, input.session_id]
   );
   if (!tx) {
-    throw new Error('Sessione demo non valida per questo ordine.');
+    throw new AppError('Sessione demo non valida per questo ordine.', 400);
   }
 
-  return markOrderPaid(db, notifEnv, {
+  const paid = await markOrderPaid(db, notifEnv, {
     orderId: order.id,
     provider: 'demo',
     sessionId: input.session_id,
@@ -2446,25 +3539,40 @@ export async function completeDemoPayment(
     amountCents: Math.round(order.total_amount * 100),
     currency: 'EUR',
   });
+  return attachOrderToken(db, paid, input.auth?.sessionSecret);
 }
 
 export async function switchUnderThresholdOrderToPickup(
   db: DbClient,
   notifEnv: NotificationEnv | undefined,
-  orderCode: string
+  orderCode: string,
+  auth?: OrderAuthOptions
 ): Promise<OrderRow> {
   await ensureSeeded(db);
   const order = await lookupOrderByCode(db, orderCode);
-  if (!order) throw new Error('Ordine non trovato.');
+  if (!order) throw new AppError('Ordine non trovato.', 404);
+
+  const authorized = await isOrderAuthorized(db, order, auth);
+  if (!authorized) {
+    throw new AppError('Autorizzazione ordine richiesta per cambiare modalità di pagamento.', 403);
+  }
+
+  if (order.channel === BOTTEGA_CHANNEL) {
+    throw new AppError(
+      'Gli ordini Bottega Tipica richiedono il pre-pagamento online obbligatorio.',
+      400
+    );
+  }
   if (order.status === 'cancelled') {
-    throw new Error('Ordine annullato.');
+    throw new AppError('Ordine annullato.', 400);
   }
   if (order.payment_status === 'paid') {
-    throw new Error('Ordine già pagato online.');
+    throw new AppError('Ordine già pagato online.', 400);
   }
   if (order.payment_required === 1) {
-    throw new Error(
-      'Questo ordine supera la soglia di pagamento anticipato: è richiesto il pagamento online.'
+    throw new AppError(
+      'Questo ordine supera la soglia di pagamento anticipato: è richiesto il pagamento online.',
+      400
     );
   }
 
@@ -2495,7 +3603,7 @@ export async function switchUnderThresholdOrderToPickup(
   );
 
   const updated = await lookupOrderByCode(db, order.order_code);
-  if (!updated) throw new Error('Ordine non trovato.');
+  if (!updated) throw new AppError('Ordine non trovato.', 404);
 
   if (updated.customer_email) {
     const location = await getLocationById(db, updated.location_id);
@@ -2527,7 +3635,7 @@ export async function switchUnderThresholdOrderToPickup(
     }
   }
 
-  return updated;
+  return attachOrderToken(db, updated, auth?.sessionSecret);
 }
 
 async function enrichOrdersWithLocations(db: DbClient, orders: OrderRow[]): Promise<OrderRow[]> {
@@ -2559,17 +3667,33 @@ export async function registerCustomer(
 ): Promise<{ customer: CustomerRow; orders: OrderRow[] }> {
   await ensureSeeded(db);
   const name = (input.name || '').trim();
-  const email = (input.email || '').trim().toLowerCase() || null;
-  const phone = (input.phone || '').trim() || null;
+  const rawEmail = (input.email || '').trim().toLowerCase();
+  const rawPhone = (input.phone || '').trim();
   const password = (input.password || '').trim();
 
-  if (name.length < 2) throw new Error('Inserisci il tuo nome.');
-  if (!email && !phone) throw new Error('Per registrarti inserisci almeno Email o Telefono.');
-  if (password.length < 4) throw new Error('Scegli una password di almeno 4 caratteri.');
+  if (name.length < 2 || name.length > 100 || hasDisallowedControlChars(name)) {
+    throw new AppError('Inserisci un nome valido (2–100 caratteri).', 400);
+  }
+  if (rawEmail && !isValidEmailAddress(rawEmail)) {
+    throw new AppError('Indirizzo email non valido.', 400);
+  }
+  if (rawPhone && !/^[+0-9\s\-().]{5,30}$/.test(rawPhone)) {
+    throw new AppError('Numero di telefono non valido.', 400);
+  }
+
+  const email = rawEmail || null;
+  const phone = rawPhone || null;
+
+  if (!email && !phone) {
+    throw new AppError('Per registrarti inserisci almeno Email o Telefono.', 400);
+  }
+  if (password.length < 4 || password.length > 128) {
+    throw new AppError('Scegli una password tra 4 e 128 caratteri.', 400);
+  }
 
   const existing = email
     ? await db.first<CustomerRow & { password_hash?: string }>(
-        'SELECT * FROM customers WHERE email = ? AND is_registered = 1',
+        'SELECT * FROM customers WHERE LOWER(email) = ? AND is_registered = 1',
         [email]
       )
     : await db.first<CustomerRow & { password_hash?: string }>(
@@ -2578,17 +3702,20 @@ export async function registerCustomer(
       );
 
   if (existing) {
-    throw new Error('Esiste già un account registrato con questi recapiti. Effettua il login.');
+    throw new AppError(
+      'Esiste già un account registrato con questi recapiti. Effettua il login.',
+      409
+    );
   }
 
-  const hash = await sha256Hex(password);
+  const pbkdf2 = await hashSecretPbkdf2(password);
   const now = nowIso();
   const id = `cust_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
 
   await db.run(
     `INSERT INTO customers (id, name, phone, email, marketing_opt_in, password_hash, is_registered, created_at, updated_at)
      VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)`,
-    [id, name, phone, email, input.marketing_opt_in ? 1 : 0, hash, now, now]
+    [id, name, phone, email, input.marketing_opt_in ? 1 : 0, pbkdf2.encoded, now, now]
   );
 
   const customer: CustomerRow = {
@@ -2605,41 +3732,92 @@ export async function registerCustomer(
   return { customer, orders: [] };
 }
 
+async function loadOrdersForCustomer(
+  db: DbClient,
+  customerId: string,
+  sessionSecret?: string
+): Promise<OrderRow[]> {
+  const rawOrders = await db.all<OrderRow>(
+    'SELECT * FROM orders WHERE customer_id = ? ORDER BY created_at DESC LIMIT 25',
+    [customerId]
+  );
+  for (const ord of rawOrders) {
+    ord.items = await db.all<OrderItemRow>('SELECT * FROM order_items WHERE order_id = ?', [ord.id]);
+  }
+  const enriched = await enrichOrdersWithLocations(db, rawOrders);
+  const secret = await resolveSecretForOrders(db, sessionSecret);
+  return Promise.all(enriched.map((ord) => attachOrderToken(db, ord, secret)));
+}
+
 export async function loginCustomer(
   db: DbClient,
-  input: { identifier: string; password: string }
+  input: { identifier: string; password: string; sessionSecret?: string }
 ): Promise<{ customer: CustomerRow; orders: OrderRow[] }> {
   await ensureSeeded(db);
   const identifier = (input.identifier || '').trim().toLowerCase();
   const password = (input.password || '').trim();
-  if (!identifier || !password) throw new Error('Inserisci email/telefono e password.');
+  if (!identifier || !password || identifier.length > 160 || password.length > 128) {
+    throw new AppError('Credenziali non valide.', 401);
+  }
 
   const row = await db.first<CustomerRow & { password_hash?: string }>(
     'SELECT * FROM customers WHERE is_registered = 1 AND (LOWER(email) = ? OR phone = ?)',
     [identifier, identifier]
   );
-  if (!row) throw new Error('Account non trovato.');
 
-  const hash = await sha256Hex(password);
-  if (row.password_hash !== hash) throw new Error('Password non corretta.');
+  let passwordMatched = false;
+  let needsPbkdf2Upgrade = false;
 
-  const rawOrders = await db.all<OrderRow>(
-    'SELECT * FROM orders WHERE customer_id = ? OR (customer_email IS NOT NULL AND LOWER(customer_email) = ?) ORDER BY created_at DESC LIMIT 25',
-    [row.id, row.email ?? '']
-  );
-
-  for (const ord of rawOrders) {
-    ord.items = await db.all<OrderItemRow>('SELECT * FROM order_items WHERE order_id = ?', [ord.id]);
+  if (row?.password_hash) {
+    if (row.password_hash.startsWith('pbkdf2_sha256$')) {
+      passwordMatched = await verifySecretPbkdf2(password, row.password_hash);
+    } else {
+      const legacySha = await sha256Hex(password);
+      passwordMatched = timingSafeEqualString(legacySha, row.password_hash);
+      needsPbkdf2Upgrade = passwordMatched;
+    }
+  } else {
+    // Perform dummy digest to equalize response timing on missing accounts
+    await sha256Hex(password);
   }
 
-  const orders = await enrichOrdersWithLocations(db, rawOrders);
+  if (!row || !passwordMatched) {
+    throw new AppError('Credenziali non valide.', 401);
+  }
+
+  if (needsPbkdf2Upgrade) {
+    const upgraded = await hashSecretPbkdf2(password);
+    await db.run('UPDATE customers SET password_hash = ?, updated_at = ? WHERE id = ?', [
+      upgraded.encoded,
+      nowIso(),
+      row.id,
+    ]);
+  }
+
+  const orders = await loadOrdersForCustomer(db, row.id, input.sessionSecret);
   const { password_hash: _ignored, ...safeCustomer } = row;
   return { customer: safeCustomer, orders };
+}
+
+export async function getCustomerSessionProfile(
+  db: DbClient,
+  customerId: string,
+  sessionSecret?: string
+): Promise<{ customer: CustomerRow; orders: OrderRow[] } | null> {
+  await ensureSeeded(db);
+  const row = await db.first<CustomerRow & { password_hash?: string }>(
+    'SELECT id, name, phone, email, marketing_opt_in, is_registered, created_at, updated_at FROM customers WHERE id = ? AND is_registered = 1',
+    [customerId]
+  );
+  if (!row) return null;
+  const orders = await loadOrdersForCustomer(db, row.id, sessionSecret);
+  return { customer: row, orders };
 }
 
 export async function lookupOrderByCode(db: DbClient, code: string): Promise<OrderRow | null> {
   await ensureSeeded(db);
   const normalized = code.trim().toUpperCase();
+  if (!normalized || normalized.length > 32) return null;
   const order = await db.first<OrderRow>('SELECT * FROM orders WHERE UPPER(order_code) = ?', [normalized]);
   if (!order) return null;
   order.items = await db.all<OrderItemRow>('SELECT * FROM order_items WHERE order_id = ?', [order.id]);
@@ -2654,28 +3832,41 @@ export async function getLabReport(
   requestedLocation?: LocationId | 'all'
 ): Promise<LabReportResponse> {
   await ensureSeeded(db);
+  if (!isValidIsoDate(pickupDate)) {
+    throw new AppError('Formato data non valido (atteso YYYY-MM-DD).', 400);
+  }
   const locations = await getLocations(db);
   const settings = await getPublicSettings(db);
   const rome = getRomeDateTimeParts();
 
   let effectiveLocation: LocationId | 'all' = requestedLocation || 'all';
-  const hidePrices = actor?.role === 'lab';
+  const isLabLike = actor?.role === 'lab' || actor?.role === 'warehouse';
+  const isStaff = actor?.role === 'staff';
+  const hidePrices = Boolean(isLabLike);
+  const hideFinancialSummary = hidePrices || Boolean(isStaff);
 
   if (actor) {
-    if (actor.role === 'lab') {
+    if (isLabLike) {
       effectiveLocation = 'all';
-    } else if (actor.role === 'manager' || actor.role === 'staff') {
-      effectiveLocation = actor.location_id ?? 'cesate';
+    } else if (actor.role === 'manager') {
+      effectiveLocation = requestedLocation || 'all';
+    } else if (actor.role === 'staff') {
+      const ownLocation = actor.location_id ?? 'cesate';
+      if (requestedLocation && requestedLocation !== 'all' && requestedLocation !== ownLocation) {
+        throw new AppError('Permesso negato: non puoi visualizzare report di un’altra sede.', 403);
+      }
+      effectiveLocation = ownLocation;
     }
   }
 
   const allDateOrdersRaw =
     effectiveLocation === 'all'
-      ? await db.all<OrderRow>('SELECT * FROM orders WHERE pickup_date = ? ORDER BY created_at ASC', [
-          pickupDate,
-        ])
+      ? await db.all<OrderRow>(
+          "SELECT * FROM orders WHERE pickup_date = ? AND COALESCE(channel, 'point_forno') = 'point_forno' ORDER BY created_at ASC",
+          [pickupDate]
+        )
       : await db.all<OrderRow>(
-          "SELECT * FROM orders WHERE pickup_date = ? AND COALESCE(location_id, 'cesate') = ? ORDER BY created_at ASC",
+          "SELECT * FROM orders WHERE pickup_date = ? AND COALESCE(location_id, 'cesate') = ? AND COALESCE(channel, 'point_forno') = 'point_forno' ORDER BY created_at ASC",
           [pickupDate, effectiveLocation]
         );
 
@@ -2695,20 +3886,20 @@ export async function getLabReport(
           `SELECT oi.*, COALESCE(o.location_id, 'cesate') as order_location_id
            FROM order_items oi
            INNER JOIN orders o ON o.id = oi.order_id
-           WHERE o.pickup_date = ? AND ${WORKABLE_ORDER_SQL_COND}`,
+           WHERE o.pickup_date = ? AND COALESCE(o.channel, 'point_forno') = 'point_forno' AND ${WORKABLE_ORDER_SQL_COND}`,
           [pickupDate]
         )
       : await db.all<OrderItemRow & { order_location_id: string }>(
           `SELECT oi.*, COALESCE(o.location_id, 'cesate') as order_location_id
            FROM order_items oi
            INNER JOIN orders o ON o.id = oi.order_id
-           WHERE o.pickup_date = ? AND COALESCE(o.location_id, 'cesate') = ? AND ${WORKABLE_ORDER_SQL_COND}`,
+           WHERE o.pickup_date = ? AND COALESCE(o.location_id, 'cesate') = ? AND COALESCE(o.channel, 'point_forno') = 'point_forno' AND ${WORKABLE_ORDER_SQL_COND}`,
           [pickupDate, effectiveLocation]
         );
 
   // Also load items for unpaid orders for super_admin/manager visibility (not counted in production!)
   const unpaidItemsByOrder = new Map<string, OrderItemRow[]>();
-  if (!hidePrices && unpaidPendingOrders.length > 0) {
+  if (!hideFinancialSummary && unpaidPendingOrders.length > 0) {
     const unpaidIds = unpaidPendingOrders.map((u) => u.id);
     for (let i = 0; i < unpaidIds.length; i += 40) {
       const chunk = unpaidIds.slice(i, i + 40);
@@ -2794,7 +3985,7 @@ export async function getLabReport(
         category: item.category,
         source: item.source,
         total_quantity: item.quantity,
-        total_revenue: hidePrices ? 0 : item.line_total,
+        total_revenue: hideFinancialSummary ? 0 : item.line_total,
         order_count: 1,
         by_location: byLoc,
         orderIds: new Set([item.order_id]),
@@ -2802,7 +3993,7 @@ export async function getLabReport(
     } else {
       existing.total_quantity += item.quantity;
       existing.by_location[lid] += item.quantity;
-      if (!hidePrices) {
+      if (!hideFinancialSummary) {
         existing.total_revenue = Math.round((existing.total_revenue + item.line_total) * 100) / 100;
       }
       existing.orderIds.add(item.order_id);
@@ -2853,7 +4044,7 @@ export async function getLabReport(
     }));
 
   const totalItems = aggregatedItems.reduce((acc, i) => acc + i.total_quantity, 0);
-  const totalRevenue = hidePrices
+  const totalRevenue = hideFinancialSummary
     ? 0
     : Math.round(workableOrders.reduce((acc, o) => acc + o.total_amount, 0) * 100) / 100;
 
@@ -2919,16 +4110,20 @@ export async function getLabReport(
     aggregated_items: aggregatedItems,
     location_breakdowns: locationBreakdowns,
     orders: hidePrices ? [] : workableOrders,
-    unpaid_pending_orders: hidePrices ? [] : unpaidPendingOrders,
-    unpaid_pending_count: hidePrices ? 0 : unpaidPendingOrders.length,
+    unpaid_pending_orders: hideFinancialSummary ? [] : unpaidPendingOrders,
+    unpaid_pending_count: hideFinancialSummary ? 0 : unpaidPendingOrders.length,
     consolidation_status: {
       cutoff_hour: settings.cutoff_hour,
       consolidation_hour: settings.consolidation_hour,
       rome_time: rome.timeStr,
       phase,
     },
-    email_preview_subject: `Consuntivo Laboratorio Pizz'Orto — ${scopeTitle} (${formattedDate})`,
-    email_preview_body: `CONSUNTIVO PRODUZIONE LABORATORIO — Ritiro ${formattedDate}\nAmbito: ${scopeTitle}\nStato: ${phaseLabel}\nTotale ordini confermati: ${workableOrders.length} (Cesate: ${ordersByLocation.cesate} · Garbagnate: ${ordersByLocation.garbagnate} · Arese: ${ordersByLocation.arese}) | Pezzi totali: ${totalItems}\n\nRIEPILOGO QUANTITÀ AGGREGATE:\n${linesText}${sortingText}`,
+    email_preview_subject: hideFinancialSummary
+      ? ''
+      : `Consuntivo Laboratorio Pizz'Orto — ${scopeTitle} (${formattedDate})`,
+    email_preview_body: hideFinancialSummary
+      ? ''
+      : `CONSUNTIVO PRODUZIONE LABORATORIO — Ritiro ${formattedDate}\nAmbito: ${scopeTitle}\nStato: ${phaseLabel}\nTotale ordini confermati: ${workableOrders.length} (Cesate: ${ordersByLocation.cesate} · Garbagnate: ${ordersByLocation.garbagnate} · Arese: ${ordersByLocation.arese}) | Pezzi totali: ${totalItems}\n\nRIEPILOGO QUANTITÀ AGGREGATE:\n${linesText}${sortingText}`,
   };
 }
 
@@ -2954,8 +4149,25 @@ export async function updateOrdersBatchStatus(
 }> {
   await ensureSeeded(db);
 
-  if (actor?.role === 'lab') {
-    throw new Error('Il ruolo Laboratorio è in sola lettura sulla produzione.');
+  if (actor?.role === 'lab' || actor?.role === 'warehouse') {
+    throw new AppError('Questo ruolo è in sola lettura sulla produzione Forno.', 403);
+  }
+  if (!input.order_id && !isValidIsoDate(input.pickup_date || '')) {
+    throw new AppError('Formato data non valido (atteso YYYY-MM-DD).', 400);
+  }
+  const validStatuses: OrderStatus[] = ['pending', 'sent_to_lab', 'ready_for_pickup', 'picked_up', 'cancelled'];
+  if (!validStatuses.includes(input.status)) {
+    throw new AppError('Stato ordine non valido.', 400);
+  }
+  if (
+    actor?.role === 'staff' &&
+    input.status !== 'ready_for_pickup' &&
+    input.status !== 'picked_up'
+  ) {
+    throw new AppError(
+      'Permesso negato: i dipendenti di sede possono impostare solo "Pronto per il ritiro" o "Ritirato".',
+      403
+    );
   }
 
   const now = nowIso();
@@ -2966,33 +4178,46 @@ export async function updateOrdersBatchStatus(
 
   if (input.order_id) {
     const row = await db.first<OrderRow>('SELECT * FROM orders WHERE id = ?', [input.order_id]);
-    if (!row) throw new Error('Ordine non trovato.');
+    if (!row) throw new AppError('Ordine non trovato.', 404);
+    if (row.channel === BOTTEGA_CHANNEL) {
+      throw new AppError(
+        'Ordine Bottega Tipica: usa il flusso logistico Bottega Tipica (/api/admin/bottega/logistics).',
+        400
+      );
+    }
     if ((actor?.role === 'manager' || actor?.role === 'staff') && actor.location_id) {
       const ordLoc = isValidLocationId(row.location_id) ? row.location_id : 'cesate';
       if (ordLoc !== actor.location_id) {
-        throw new Error('Permesso negato: puoi gestire solo gli ordini della tua sede.');
+        throw new AppError('Permesso negato: puoi gestire solo gli ordini della tua sede.', 403);
       }
     }
     if (input.status !== 'cancelled' && !isWorkableOrderRow(row)) {
-      throw new Error(
-        `Ordine ${row.order_code} in attesa di pagamento online: non può entrare in lavorazione finché il pagamento non è confermato.`
+      throw new AppError(
+        `Ordine ${row.order_code} in attesa di pagamento online: non può entrare in lavorazione finché il pagamento non è confermato.`,
+        400
       );
     }
     targetOrders = [row];
   } else {
     let filterLoc: LocationId | 'all' = input.location_id || 'all';
     if ((actor?.role === 'manager' || actor?.role === 'staff') && actor.location_id) {
+      if (input.location_id && input.location_id !== actor.location_id) {
+        throw new AppError(
+          'Permesso negato: puoi aggiornare gli ordini solo della tua sede.',
+          403
+        );
+      }
       filterLoc = actor.location_id;
     }
 
     targetOrders =
       filterLoc === 'all'
         ? await db.all<OrderRow>(
-            `SELECT * FROM orders o WHERE o.pickup_date = ? AND ${WORKABLE_ORDER_SQL_COND}`,
+            `SELECT * FROM orders o WHERE o.pickup_date = ? AND COALESCE(o.channel, 'point_forno') = 'point_forno' AND ${WORKABLE_ORDER_SQL_COND}`,
             [input.pickup_date]
           )
         : await db.all<OrderRow>(
-            `SELECT * FROM orders o WHERE o.pickup_date = ? AND COALESCE(o.location_id, 'cesate') = ? AND ${WORKABLE_ORDER_SQL_COND}`,
+            `SELECT * FROM orders o WHERE o.pickup_date = ? AND COALESCE(o.location_id, 'cesate') = ? AND COALESCE(o.channel, 'point_forno') = 'point_forno' AND ${WORKABLE_ORDER_SQL_COND}`,
             [input.pickup_date, filterLoc]
           );
   }
@@ -3172,12 +4397,20 @@ export async function sendLabConsolidatedReport(
   log: LabDispatchLogRow;
 }> {
   await ensureSeeded(db);
-  if (
-    options.actor &&
-    options.actor.role !== 'super_admin' &&
-    options.actor.role !== 'manager'
-  ) {
-    throw new Error('Permesso negato: solo Super Admin o Manager possono inviare il consuntivo.');
+  if (options.actor && options.actor.role !== 'super_admin') {
+    throw new AppError(
+      'Permesso negato: solo il Super Admin può inviare il consuntivo laboratorio.',
+      403
+    );
+  }
+  if (options.pickupDate && !isValidIsoDate(options.pickupDate)) {
+    throw new AppError('Formato data non valido (atteso YYYY-MM-DD).', 400);
+  }
+  if (options.overrideRecipient) {
+    const trimmedOverride = options.overrideRecipient.trim();
+    if (trimmedOverride && !isValidEmailAddress(trimmedOverride)) {
+      throw new AppError('Indirizzo email destinatario non valido.', 400);
+    }
   }
 
   const rome = getRomeDateTimeParts();
@@ -3196,8 +4429,8 @@ export async function sendLabConsolidatedReport(
   const settings = await getPublicSettings(db);
   const recipientEmail = (
     options.overrideRecipient ||
-    settings.lab_report_email ||
-    notifEnv.LAB_REPORT_EMAIL ||
+    cleanNotificationEnvValue(settings.lab_report_email) ||
+    cleanNotificationEnvValue(notifEnv.LAB_REPORT_EMAIL) ||
     ''
   ).trim();
 
@@ -3281,8 +4514,8 @@ export async function getAdminNotificationOverview(
   paymentEnv: PaymentEnv
 ) {
   await ensureSeeded(db);
-  if (actor.role !== 'super_admin' && actor.role !== 'manager') {
-    throw new Error('Permesso negato: sezione riservata a Super Admin e Manager.');
+  if (actor.role !== 'super_admin') {
+    throw new AppError('Permesso negato: sezione notifiche riservata al Super Admin.', 403);
   }
   const settings = await getPublicSettings(db);
   const [labLogs, deliveries] = await Promise.all([
@@ -3306,19 +4539,24 @@ export async function updateNotificationSettings(
   input: { lab_report_email: string }
 ): Promise<{ lab_report_email: string }> {
   await ensureSeeded(db);
-  if (actor.role !== 'super_admin' && actor.role !== 'manager') {
-    throw new Error('Permesso negato: solo Super Admin e Manager possono modificare i recapiti.');
+  if (actor.role !== 'super_admin') {
+    throw new AppError('Permesso negato: solo il Super Admin può modificare i recapiti.', 403);
   }
   const raw = (input.lab_report_email || '').trim();
+  if (raw.length > 500 || hasDisallowedControlChars(raw)) {
+    throw new AppError('Formato lista email non valido.', 400);
+  }
   if (raw) {
     const parts = raw
       .split(',')
       .map((s) => s.trim())
       .filter(Boolean);
-    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+    if (parts.length > 10) {
+      throw new AppError('Massimo 10 indirizzi email consentiti.', 400);
+    }
     for (const part of parts) {
-      if (!emailRegex.test(part)) {
-        throw new Error(`Indirizzo email non valido: "${part}"`);
+      if (!isValidEmailAddress(part)) {
+        throw new AppError(`Indirizzo email non valido: "${part}"`, 400);
       }
     }
   }
@@ -3345,8 +4583,11 @@ export async function upsertLocalProduct(
   actor?: AdminSessionUser
 ): Promise<MenuItem> {
   await ensureSeeded(db);
-  if (actor && actor.role !== 'super_admin' && actor.role !== 'manager') {
-    throw new Error('Permesso negato: solo Super Admin e Manager possono creare prodotti esclusivi.');
+  if (actor && actor.role !== 'super_admin') {
+    throw new AppError(
+      'Permesso negato: solo il Super Admin può creare o modificare prodotti esclusivi.',
+      403
+    );
   }
 
   if (
@@ -3355,7 +4596,7 @@ export async function upsertLocalProduct(
     isValidLocationId(input.owner_location_id) &&
     input.owner_location_id !== actor.location_id
   ) {
-    throw new Error('Permesso negato: puoi creare prodotti esclusivi solo per la tua sede.');
+    throw new AppError('Permesso negato: puoi creare prodotti esclusivi solo per la tua sede.', 403);
   }
   const ownerLoc: LocationId =
     actor?.role === 'manager' && actor.location_id
@@ -3365,22 +4606,49 @@ export async function upsertLocalProduct(
       : 'cesate';
 
   const now = nowIso();
-  const name = input.name.trim();
-  if (!name) throw new Error('Nome prodotto obbligatorio.');
+  const name = (input.name || '').trim();
+  if (!name || name.length > 120 || hasDisallowedControlChars(name)) {
+    throw new AppError('Nome prodotto obbligatorio (max 120 caratteri validi).', 400);
+  }
+  const category = (input.category || '').trim() || 'Esclusive del Point';
+  if (category.length > 80 || hasDisallowedControlChars(category)) {
+    throw new AppError('Categoria non valida (max 80 caratteri).', 400);
+  }
+  const description = (input.description || '').trim();
+  if (description.length > 600 || hasDisallowedControlChars(description, true)) {
+    throw new AppError('Descrizione troppo lunga (max 600 caratteri).', 400);
+  }
+  const rawPrice = Number(input.price);
+  if (!Number.isFinite(rawPrice) || rawPrice < 0 || rawPrice > 1000) {
+    throw new AppError('Prezzo prodotto non valido (0 – 1000 €).', 400);
+  }
+
+  const rawImageUrl = input.image_url?.trim() || '';
+  if (rawImageUrl) {
+    if (
+      rawImageUrl.length > 500 ||
+      hasDisallowedControlChars(rawImageUrl) ||
+      !(
+        rawImageUrl.startsWith('https://') ||
+        rawImageUrl.startsWith('http://') ||
+        rawImageUrl.startsWith('/')
+      )
+    ) {
+      throw new AppError('URL immagine non valido.', 400);
+    }
+  }
 
   const cSlug = slugify(name);
   const id = input.id || `local__${ownerLoc}__${cSlug}-${Date.now().toString(36).slice(-4)}`;
   const existing = await db.first<MenuItem>('SELECT * FROM menu_items WHERE id = ?', [id]);
 
   if (existing && actor?.role === 'manager' && existing.owner_location_id !== ownerLoc) {
-    throw new Error('Non puoi modificare un prodotto esclusivo di un’altra sede.');
+    throw new AppError('Non puoi modificare un prodotto esclusivo di un’altra sede.', 403);
   }
 
   const isActive = input.is_active === false ? 0 : 1;
-  const price = Math.max(0, Math.round(Number(input.price) * 100) / 100);
-  const imageUrl = input.image_url?.trim()
-    ? input.image_url.trim()
-    : getGeneratedProductImage(id, name);
+  const price = Math.max(0, Math.round(rawPrice * 100) / 100);
+  const imageUrl = rawImageUrl ? rawImageUrl : getGeneratedProductImage(id, name);
 
   if (existing) {
     await db.run(
@@ -3390,8 +4658,8 @@ export async function upsertLocalProduct(
        WHERE id = ?`,
       [
         name,
-        input.category.trim() || 'Esclusive del Point',
-        input.description.trim(),
+        category,
+        description,
         price,
         price,
         cSlug,
@@ -3410,8 +4678,8 @@ export async function upsertLocalProduct(
       [
         id,
         name,
-        input.category.trim() || 'Esclusive del Point',
-        input.description.trim(),
+        category,
+        description,
         price,
         price,
         cSlug,
@@ -3436,7 +4704,7 @@ export async function upsertLocalProduct(
 
   const items = await getMenuItems(db, true, ownerLoc);
   const saved = items.find((m) => m.id === id);
-  if (!saved) throw new Error('Errore nel salvataggio del prodotto.');
+  if (!saved) throw new AppError('Errore nel salvataggio del prodotto.', 500);
   return saved;
 }
 
@@ -3452,8 +4720,8 @@ export async function updateLocationMenuItem(
   actor?: AdminSessionUser
 ): Promise<MenuItem> {
   await ensureSeeded(db);
-  if (actor && actor.role !== 'super_admin' && actor.role !== 'manager') {
-    throw new Error('Permesso negato.');
+  if (actor && actor.role !== 'super_admin') {
+    throw new AppError('Permesso negato: modifica catalogo riservata al Super Admin.', 403);
   }
 
   if (
@@ -3462,20 +4730,20 @@ export async function updateLocationMenuItem(
     isValidLocationId(input.location_id) &&
     input.location_id !== actor.location_id
   ) {
-    throw new Error('Permesso negato: puoi modificare il listino solo della tua sede.');
+    throw new AppError('Permesso negato: puoi modificare il listino solo della tua sede.', 403);
   }
   const targetLoc: LocationId =
     actor?.role === 'manager' && actor.location_id ? actor.location_id : input.location_id;
 
   if (!isValidLocationId(targetLoc)) {
-    throw new Error('Sede non valida.');
+    throw new AppError('Sede non valida.', 400);
   }
 
   const product = await db.first<MenuItem>('SELECT * FROM menu_items WHERE id = ?', [input.menu_item_id]);
-  if (!product) throw new Error('Prodotto non trovato.');
+  if (!product) throw new AppError('Prodotto non trovato.', 404);
 
   if (product.owner_location_id && product.owner_location_id !== targetLoc) {
-    throw new Error('Questo prodotto è esclusivo di un’altra sede.');
+    throw new AppError('Questo prodotto è esclusivo di un’altra sede.', 403);
   }
 
   const existingCfg = await db.first<LocationMenuItemRow>(
@@ -3495,10 +4763,15 @@ export async function updateLocationMenuItem(
   if (input.realign_price) {
     nextCustomPrice = null;
   } else if (input.custom_price !== undefined) {
-    nextCustomPrice =
-      input.custom_price === null
-        ? null
-        : Math.max(0, Math.round(Number(input.custom_price) * 100) / 100);
+    if (input.custom_price === null) {
+      nextCustomPrice = null;
+    } else {
+      const parsed = Number(input.custom_price);
+      if (!Number.isFinite(parsed) || parsed < 0 || parsed > 1000) {
+        throw new AppError('Prezzo personalizzato non valido (0 – 1000 €).', 400);
+      }
+      nextCustomPrice = Math.max(0, Math.round(parsed * 100) / 100);
+    }
   }
 
   await db.run(
@@ -3518,7 +4791,7 @@ export async function updateLocationMenuItem(
 
   const updatedList = await getMenuItems(db, true, targetLoc);
   const updated = updatedList.find((m) => m.id === input.menu_item_id);
-  if (!updated) throw new Error('Errore aggiornamento prodotto.');
+  if (!updated) throw new AppError('Errore aggiornamento prodotto.', 500);
   return updated;
 }
 
@@ -3554,7 +4827,7 @@ export async function updateStoreHours(
 ): Promise<StoreHoursRow[]> {
   await ensureSeeded(db);
   if (actor && actor.role !== 'super_admin' && actor.role !== 'manager') {
-    throw new Error('Permesso negato.');
+    throw new AppError('Permesso negato.', 403);
   }
   if (
     actor?.role === 'manager' &&
@@ -3562,25 +4835,32 @@ export async function updateStoreHours(
     isValidLocationId(locationId) &&
     locationId !== actor.location_id
   ) {
-    throw new Error('Permesso negato: puoi modificare gli orari solo della tua sede.');
+    throw new AppError('Permesso negato: puoi modificare gli orari solo della tua sede.', 403);
+  }
+  if (!Array.isArray(hours) || hours.length === 0 || hours.length > 7) {
+    throw new AppError('Dati orari settimanali non validi.', 400);
   }
   const targetLoc: LocationId =
     actor?.role === 'manager' && actor.location_id ? actor.location_id : locationId;
 
   for (const row of hours) {
+    const dow = Number(row.day_of_week);
+    if (!Number.isInteger(dow) || dow < 0 || dow > 6) {
+      throw new AppError('Giorno settimana non valido (0–6).', 400);
+    }
     await db.run(
       `INSERT OR REPLACE INTO location_store_hours
         (location_id, day_of_week, is_open, open_morning, close_morning, open_afternoon, close_afternoon, pickup_slots)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         targetLoc,
-        row.day_of_week,
+        dow,
         row.is_open ? 1 : 0,
-        row.open_morning || '',
-        row.close_morning || '',
-        row.open_afternoon || '',
-        row.close_afternoon || '',
-        row.pickup_slots || '[]',
+        (row.open_morning || '').slice(0, 10),
+        (row.close_morning || '').slice(0, 10),
+        (row.open_afternoon || '').slice(0, 10),
+        (row.close_afternoon || '').slice(0, 10),
+        (row.pickup_slots || '[]').slice(0, 500),
       ]
     );
     if (targetLoc === 'cesate') {
@@ -3589,13 +4869,13 @@ export async function updateStoreHours(
           (day_of_week, is_open, open_morning, close_morning, open_afternoon, close_afternoon, pickup_slots)
          VALUES (?, ?, ?, ?, ?, ?, ?)`,
         [
-          row.day_of_week,
+          dow,
           row.is_open ? 1 : 0,
-          row.open_morning || '',
-          row.close_morning || '',
-          row.open_afternoon || '',
-          row.close_afternoon || '',
-          row.pickup_slots || '[]',
+          (row.open_morning || '').slice(0, 10),
+          (row.close_morning || '').slice(0, 10),
+          (row.open_afternoon || '').slice(0, 10),
+          (row.close_afternoon || '').slice(0, 10),
+          (row.pickup_slots || '[]').slice(0, 500),
         ]
       );
     }
@@ -3620,7 +4900,14 @@ export async function upsertCalendarOverride(
 ): Promise<CalendarOverrideRow[]> {
   await ensureSeeded(db);
   if (actor && actor.role !== 'super_admin' && actor.role !== 'manager') {
-    throw new Error('Permesso negato.');
+    throw new AppError('Permesso negato.', 403);
+  }
+  if (!isValidIsoDate(input.date || '')) {
+    throw new AppError('Formato data eccezione non valido (atteso YYYY-MM-DD).', 400);
+  }
+  const note = (input.note || '').trim();
+  if (note.length > 250 || hasDisallowedControlChars(note)) {
+    throw new AppError('Nota calendario non valida (max 250 caratteri).', 400);
   }
   if (
     actor?.role === 'manager' &&
@@ -3628,7 +4915,7 @@ export async function upsertCalendarOverride(
     isValidLocationId(input.location_id) &&
     input.location_id !== actor.location_id
   ) {
-    throw new Error('Permesso negato: puoi modificare il calendario solo della tua sede.');
+    throw new AppError('Permesso negato: puoi modificare il calendario solo della tua sede.', 403);
   }
   const targetLoc: LocationId =
     actor?.role === 'manager' && actor.location_id
@@ -3646,12 +4933,12 @@ export async function upsertCalendarOverride(
       targetLoc,
       input.date,
       input.is_open ? 1 : 0,
-      input.open_morning ?? null,
-      input.close_morning ?? null,
-      input.open_afternoon ?? null,
-      input.close_afternoon ?? null,
-      input.pickup_slots ? JSON.stringify(input.pickup_slots) : null,
-      (input.note || '').trim(),
+      input.open_morning ? input.open_morning.slice(0, 10) : null,
+      input.close_morning ? input.close_morning.slice(0, 10) : null,
+      input.open_afternoon ? input.open_afternoon.slice(0, 10) : null,
+      input.close_afternoon ? input.close_afternoon.slice(0, 10) : null,
+      input.pickup_slots ? JSON.stringify(input.pickup_slots.slice(0, 20)) : null,
+      note,
       now,
     ]
   );
@@ -3666,7 +4953,10 @@ export async function deleteCalendarOverride(
 ): Promise<CalendarOverrideRow[]> {
   await ensureSeeded(db);
   if (actor && actor.role !== 'super_admin' && actor.role !== 'manager') {
-    throw new Error('Permesso negato.');
+    throw new AppError('Permesso negato.', 403);
+  }
+  if (!isValidIsoDate(date || '')) {
+    throw new AppError('Formato data non valido (atteso YYYY-MM-DD).', 400);
   }
   if (
     actor?.role === 'manager' &&
@@ -3674,7 +4964,10 @@ export async function deleteCalendarOverride(
     isValidLocationId(locationId) &&
     locationId !== actor.location_id
   ) {
-    throw new Error('Permesso negato: puoi eliminare eccezioni calendario solo della tua sede.');
+    throw new AppError(
+      'Permesso negato: puoi eliminare eccezioni calendario solo della tua sede.',
+      403
+    );
   }
   const targetLoc: LocationId =
     actor?.role === 'manager' && actor.location_id ? actor.location_id : locationId;
@@ -3698,23 +4991,45 @@ export async function updateSyncSources(
 ): Promise<{ settings: PublicSettings; sync_log?: SyncLogRow }> {
   await ensureSeeded(db);
   if (actor && actor.role !== 'super_admin') {
-    throw new Error('Solo il Super Admin può attivare o disattivare le fonti globali pizzorto.it.');
-  }
-  const now = nowIso();
-  await db.run(
-    'INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES (?, ?, ?)',
-    ['sync_source_cesate', input.sync_source_cesate ? 'true' : 'false', now]
-  );
-  await db.run(
-    'INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES (?, ?, ?)',
-    ['sync_source_arese', input.sync_source_arese ? 'true' : 'false', now]
-  );
-  if (typeof input.sync_source_garbagnate === 'boolean') {
-    await db.run(
-      'INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES (?, ?, ?)',
-      ['sync_source_garbagnate', input.sync_source_garbagnate ? 'true' : 'false', now]
+    throw new AppError(
+      'Solo il Super Admin può attivare o disattivare le fonti globali pizzorto.it.',
+      403
     );
   }
+  const now = nowIso();
+  await Promise.all([
+    db.run(
+      'INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES (?, ?, ?)',
+      ['sync_source_cesate', input.sync_source_cesate ? 'true' : 'false', now]
+    ),
+    db.run('UPDATE catalog_sources SET is_active = ?, updated_at = ? WHERE id = ?', [
+      input.sync_source_cesate ? 1 : 0,
+      now,
+      'pizzorto_cesate',
+    ]),
+    db.run(
+      'INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES (?, ?, ?)',
+      ['sync_source_arese', input.sync_source_arese ? 'true' : 'false', now]
+    ),
+    db.run('UPDATE catalog_sources SET is_active = ?, updated_at = ? WHERE id = ?', [
+      input.sync_source_arese ? 1 : 0,
+      now,
+      'pizzorto_arese',
+    ]),
+    ...(typeof input.sync_source_garbagnate === 'boolean'
+      ? [
+          db.run(
+            'INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES (?, ?, ?)',
+            ['sync_source_garbagnate', input.sync_source_garbagnate ? 'true' : 'false', now]
+          ),
+          db.run('UPDATE catalog_sources SET is_active = ?, updated_at = ? WHERE id = ?', [
+            input.sync_source_garbagnate ? 1 : 0,
+            now,
+            'pizzorto_garbagnate',
+          ]),
+        ]
+      : []),
+  ]);
 
   let syncLog: SyncLogRow | undefined;
   if (input.run_sync_now !== false) {
@@ -3735,9 +5050,869 @@ export async function getCustomersAdmin(
 ): Promise<CustomerRow[]> {
   await ensureSeeded(db);
   if (actor && actor.role !== 'super_admin' && actor.role !== 'manager') {
-    throw new Error('Permesso negato.');
+    throw new AppError('Permesso negato.', 403);
+  }
+  if (actor?.role === 'manager') {
+    const locId = actor.location_id || 'cesate';
+    return db.all<CustomerRow>(
+      `SELECT id, name, phone, email, marketing_opt_in, is_registered, created_at, updated_at
+       FROM customers
+       WHERE EXISTS (
+         SELECT 1 FROM orders o
+         WHERE o.customer_id = customers.id AND COALESCE(o.location_id, 'cesate') = ?
+       )
+       ORDER BY created_at DESC LIMIT 200`,
+      [locId]
+    );
   }
   return db.all<CustomerRow>(
     'SELECT id, name, phone, email, marketing_opt_in, is_registered, created_at, updated_at FROM customers ORDER BY created_at DESC LIMIT 200'
   );
 }
+
+// ============================================================
+// Fase 3: Bottega Tipica & DropSync Engine Wrappers
+// ============================================================
+
+export {
+  BOTTEGA_CHANNEL,
+  getBottegaBatchSchedule,
+  calculateBottegaSellingPrice,
+  getDropSyncConfig,
+  sanitizeBottegaCatalogForViewer,
+};
+
+export async function getBottegaMenuItems(
+  db: DbClient,
+  options?: { publicOnly?: boolean }
+): Promise<MenuItem[]> {
+  await ensureSeeded(db);
+  return _getBottegaMenuItems(db, options);
+}
+
+export async function getBottegaSettings(
+  db: DbClient,
+  dropSyncEnv?: DropSyncEnv
+): Promise<BottegaSettings> {
+  await ensureSeeded(db);
+  return _getBottegaSettings(db, dropSyncEnv);
+}
+
+export async function syncBottegaFromDropSync(
+  db: DbClient,
+  env: DropSyncEnv,
+  options?: { triggerType?: 'cron' | 'manual'; fullReconcile?: boolean }
+): Promise<BottegaSyncLogRow> {
+  await ensureSeeded(db);
+  return _syncBottegaFromDropSync(db, env, options);
+}
+
+export async function importBottegaManualFallback(
+  db: DbClient,
+  actor: AdminSessionUser,
+  input: { format: 'json' | 'csv'; payload: unknown; supplier_name?: string }
+): Promise<BottegaSyncLogRow> {
+  await ensureSeeded(db);
+  return _importBottegaManualFallback(db, actor, input);
+}
+
+export async function updateBottegaProductPricing(
+  db: DbClient,
+  actor: AdminSessionUser,
+  input: {
+    menu_item_id: string;
+    variant_id?: string | null;
+    pricing_mode?: 'markup_pct' | 'manual';
+    manual_price?: number | null;
+    is_active?: boolean;
+  }
+): Promise<MenuItem> {
+  await ensureSeeded(db);
+  return _updateBottegaProductPricing(db, actor, input);
+}
+
+export async function updateBottegaSettings(
+  db: DbClient,
+  actor: AdminSessionUser,
+  input: {
+    delivery_fee?: number;
+    free_delivery_threshold?: number;
+    cutoff_dow?: number;
+    cutoff_time?: string;
+    markup_pct?: number;
+  }
+): Promise<BottegaSettings> {
+  await ensureSeeded(db);
+  return _updateBottegaSettings(db, actor, input);
+}
+
+export async function adjustBottegaWarehouseStock(
+  db: DbClient,
+  actor: AdminSessionUser,
+  input: {
+    warehouse_id: LocationId;
+    menu_item_id: string;
+    variant_id?: string;
+    quantity_delta: number;
+    movement_type?: 'load_from_supplier' | 'manual_adjust';
+    batch_week?: string | null;
+    note?: string;
+  }
+): Promise<void> {
+  await ensureSeeded(db);
+  return _adjustBottegaWarehouseStock(db, actor, input);
+}
+
+export async function transferBottegaWarehouseStock(
+  db: DbClient,
+  actor: AdminSessionUser,
+  input: {
+    from_warehouse_id: LocationId;
+    to_warehouse_id: LocationId;
+    menu_item_id: string;
+    variant_id?: string;
+    quantity: number;
+    batch_week?: string | null;
+    note?: string;
+  }
+): Promise<void> {
+  await ensureSeeded(db);
+  return _transferBottegaWarehouseStock(db, actor, input);
+}
+
+export async function createBottegaPointRequest(
+  db: DbClient,
+  actor: AdminSessionUser,
+  input: {
+    location_id?: LocationId;
+    menu_item_id: string;
+    variant_id?: string;
+    quantity: number;
+    batch_week?: string;
+    note?: string;
+  }
+): Promise<BottegaPointRequestRow> {
+  await ensureSeeded(db);
+  return _createBottegaPointRequest(db, actor, input);
+}
+
+export async function updateBottegaLogisticsStatus(
+  db: DbClient,
+  actor: AdminSessionUser,
+  notifEnv: NotificationEnv | undefined,
+  input: {
+    target_type: 'order_item' | 'order' | 'point_request' | 'batch_hub_arrival';
+    target_id: string;
+    action: 'received_at_hub' | 'received_at_point' | 'picked_up' | 'cancelled';
+  }
+): Promise<{ updated_count: number; message: string }> {
+  await ensureSeeded(db);
+  const locations = await getLocations(db);
+  return _updateBottegaLogisticsStatus(db, actor, notifEnv, input, locations);
+}
+
+export async function getBottegaAdminOverview(
+  db: DbClient,
+  actor: AdminSessionUser,
+  options?: { batchWeek?: string; locationId?: LocationId | 'all' }
+): Promise<BottegaLogisticsOverview> {
+  await ensureSeeded(db);
+  const locations = await getLocations(db);
+  return _getBottegaAdminOverview(db, actor, {
+    batchWeek: options?.batchWeek,
+    locationId: options?.locationId,
+    locations,
+  });
+}
+
+export async function exportBottegaBatchCsv(
+  db: DbClient,
+  actor: AdminSessionUser,
+  batchWeek: string
+): Promise<{ filename: string; csv: string }> {
+  await ensureSeeded(db);
+  const locations = await getLocations(db);
+  return _exportBottegaBatchCsv(db, actor, batchWeek, locations);
+}
+
+// ============================================================
+// Fase 3.1: Fonti Catalogo Unificate & Listino Unico Globale
+// ============================================================
+
+function roundCents(value: number): number {
+  return Math.max(0, Math.round(value * 100) / 100);
+}
+
+export async function getCatalogSources(
+  db: DbClient,
+  actor: AdminSessionUser
+): Promise<CatalogSourceRow[]> {
+  await ensureSeeded(db);
+  if (actor.role !== 'super_admin' && actor.role !== 'manager') {
+    throw new AppError('Permesso negato: accesso fonti catalogo riservato a Super Admin o Manager.', 403);
+  }
+
+  const [pizzortoRows, dsSuppliers, pizzortoItems, bottegaCounts] = await Promise.all([
+    db.all<{
+      id: string;
+      kind: string;
+      name: string;
+      description: string;
+      url_or_domain: string;
+      is_active: number;
+      markup_pct: number;
+      enabled_cesate: number;
+      enabled_garbagnate: number;
+      enabled_arese: number;
+      product_count: number;
+      last_synced_at: string | null;
+      updated_at: string;
+    }>('SELECT * FROM catalog_sources ORDER BY CASE id WHEN \'pizzorto_cesate\' THEN 0 WHEN \'pizzorto_arese\' THEN 1 ELSE 2 END, name ASC'),
+    db.all<BottegaSupplierRow>('SELECT * FROM ds_suppliers ORDER BY name ASC'),
+    db.all<{ source: string; source_presence: string }>(
+      "SELECT source, source_presence FROM menu_items WHERE COALESCE(channel, 'point_forno') = 'point_forno' AND owner_location_id IS NULL"
+    ),
+    db.all<{ supplier_id: string; cnt: number }>(
+      "SELECT supplier_id, COUNT(*) as cnt FROM menu_items WHERE COALESCE(channel, 'point_forno') = 'bottega_dropship' AND supplier_id IS NOT NULL GROUP BY supplier_id"
+    ),
+  ]);
+
+  const pizzortoCountByLoc: Record<LocationId, number> = {
+    cesate: 0,
+    arese: 0,
+    garbagnate: 0,
+  };
+  for (const row of pizzortoItems) {
+    let locs: LocationId[] = [];
+    try {
+      const parsed = JSON.parse(row.source_presence || '[]') as unknown;
+      if (Array.isArray(parsed)) {
+        locs = parsed.filter((v): v is LocationId => isValidLocationId(String(v)));
+      }
+    } catch {
+      locs = [];
+    }
+    if (locs.length === 0 && row.source.startsWith('pizzorto_')) {
+      const sLoc = row.source.replace('pizzorto_', '');
+      if (isValidLocationId(sLoc)) locs = [sLoc];
+    }
+    for (const l of locs) {
+      pizzortoCountByLoc[l] += 1;
+    }
+  }
+
+  const bottegaCountMap = new Map(bottegaCounts.map((b) => [b.supplier_id, Number(b.cnt || 0)]));
+
+  const hideMarkup = actor.role !== 'super_admin';
+
+  const out: CatalogSourceRow[] = pizzortoRows.map((row) => {
+    const locKey = row.id.replace('pizzorto_', '') as LocationId;
+    const computedCount = isValidLocationId(locKey) ? pizzortoCountByLoc[locKey] : 0;
+    return {
+      id: row.id,
+      kind: 'pizzorto',
+      name: row.name,
+      description: row.description,
+      url_or_domain: row.url_or_domain,
+      is_active: row.is_active === 1,
+      markup_pct: hideMarkup ? 0 : Number(row.markup_pct ?? 0),
+      enabled_cesate: row.enabled_cesate === 1,
+      enabled_garbagnate: row.enabled_garbagnate === 1,
+      enabled_arese: row.enabled_arese === 1,
+      product_count: computedCount > 0 ? computedCount : Number(row.product_count ?? 0),
+      last_synced_at: row.last_synced_at ?? null,
+      updated_at: row.updated_at,
+    };
+  });
+
+  for (const sup of dsSuppliers) {
+    out.push({
+      id: sup.id,
+      kind: sup.strategy === 'manual_import' ? 'manual_import' : 'dropsync',
+      name: sup.name,
+      description:
+        sup.strategy === 'manual_import'
+          ? 'Importazione manuale fallback (JSON/CSV)'
+          : `Fornitore DropSync Engine (${sup.domain || 'catalogo remoto'})`,
+      url_or_domain: sup.base_url || sup.domain || '',
+      is_active: sup.is_active === 1,
+      markup_pct: hideMarkup ? 0 : Number(sup.default_markup_pct ?? 50),
+      enabled_cesate: sup.enabled_cesate === undefined || Number(sup.enabled_cesate) === 1,
+      enabled_garbagnate: sup.enabled_garbagnate === undefined || Number(sup.enabled_garbagnate) === 1,
+      enabled_arese: sup.enabled_arese === undefined || Number(sup.enabled_arese) === 1,
+      product_count: bottegaCountMap.get(sup.id) ?? Number(sup.product_count ?? 0),
+      last_synced_at: sup.last_synced_at ?? null,
+      updated_at: sup.updated_at,
+    });
+  }
+
+  return out;
+}
+
+export async function updateCatalogSource(
+  db: DbClient,
+  actor: AdminSessionUser,
+  input: {
+    id: string;
+    is_active?: boolean;
+    markup_pct?: number;
+    enabled_cesate?: boolean;
+    enabled_garbagnate?: boolean;
+    enabled_arese?: boolean;
+  }
+): Promise<CatalogSourceRow> {
+  await ensureSeeded(db);
+  if (actor.role !== 'super_admin') {
+    throw new AppError(
+      'Permesso negato: solo il Super Admin può modificare fonti, ricarichi e punti vendita abilitati.',
+      403
+    );
+  }
+
+  const sourceId = (input.id || '').trim();
+  if (!sourceId) {
+    throw new AppError('ID fonte non valido.', 400);
+  }
+
+  const now = nowIso();
+
+  if (sourceId.startsWith('pizzorto_')) {
+    const existing = await db.first<{
+      id: string;
+      is_active: number;
+      markup_pct: number;
+      enabled_cesate: number;
+      enabled_garbagnate: number;
+      enabled_arese: number;
+    }>('SELECT * FROM catalog_sources WHERE id = ?', [sourceId]);
+    if (!existing) {
+      throw new AppError('Fonte pizzorto.it non trovata.', 404);
+    }
+
+    const nextActive = typeof input.is_active === 'boolean' ? (input.is_active ? 1 : 0) : existing.is_active;
+    let nextMarkup = Number(existing.markup_pct ?? 0);
+    let markupChanged = false;
+    if (input.markup_pct !== undefined) {
+      const parsed = Number(input.markup_pct);
+      if (!Number.isFinite(parsed) || parsed < 0 || parsed > 500) {
+        throw new AppError('Ricarico percentuale non valido (0 – 500%).', 400);
+      }
+      const rounded = Math.round(parsed * 100) / 100;
+      markupChanged = Math.abs(rounded - nextMarkup) > 0.001;
+      nextMarkup = rounded;
+    }
+
+    const nextCes =
+      typeof input.enabled_cesate === 'boolean' ? (input.enabled_cesate ? 1 : 0) : existing.enabled_cesate;
+    const nextGar =
+      typeof input.enabled_garbagnate === 'boolean'
+        ? input.enabled_garbagnate
+          ? 1
+          : 0
+        : existing.enabled_garbagnate;
+    const nextAre =
+      typeof input.enabled_arese === 'boolean' ? (input.enabled_arese ? 1 : 0) : existing.enabled_arese;
+
+    await db.run(
+      `UPDATE catalog_sources
+       SET is_active = ?, markup_pct = ?, enabled_cesate = ?, enabled_garbagnate = ?, enabled_arese = ?, updated_at = ?
+       WHERE id = ?`,
+      [nextActive, nextMarkup, nextCes, nextGar, nextAre, now, sourceId]
+    );
+
+    const settingKeyMap: Record<string, string> = {
+      pizzorto_cesate: 'sync_source_cesate',
+      pizzorto_arese: 'sync_source_arese',
+      pizzorto_garbagnate: 'sync_source_garbagnate',
+    };
+    const sk = settingKeyMap[sourceId];
+    if (sk) {
+      await db.run('INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES (?, ?, ?)', [
+        sk,
+        nextActive === 1 ? 'true' : 'false',
+        now,
+      ]);
+    }
+
+    if (markupChanged) {
+      const targetItems = await db.all<MenuItem>(
+        `SELECT * FROM menu_items
+         WHERE COALESCE(channel, 'point_forno') = 'point_forno'
+           AND owner_location_id IS NULL
+           AND source = ?
+           AND COALESCE(pricing_mode, 'markup_pct') != 'manual'`,
+        [sourceId]
+      );
+      for (const it of targetItems) {
+        const base = Number(it.official_price ?? it.price ?? 0);
+        const newPrice = roundCents(base * (1 + nextMarkup / 100));
+        await db.run(
+          'UPDATE menu_items SET price = ?, markup_pct = ?, updated_at = ? WHERE id = ?',
+          [newPrice, nextMarkup, now, it.id]
+        );
+      }
+    }
+  } else {
+    const existing = await db.first<BottegaSupplierRow>(
+      'SELECT * FROM ds_suppliers WHERE id = ?',
+      [sourceId]
+    );
+    if (!existing) {
+      throw new AppError('Fornitore / fonte non trovato.', 404);
+    }
+
+    const nextActive = typeof input.is_active === 'boolean' ? (input.is_active ? 1 : 0) : existing.is_active;
+    let nextMarkup = Number(existing.default_markup_pct ?? 50);
+    let markupChanged = false;
+    if (input.markup_pct !== undefined) {
+      const parsed = Number(input.markup_pct);
+      if (!Number.isFinite(parsed) || parsed < 0 || parsed > 500) {
+        throw new AppError('Ricarico percentuale non valido (0 – 500%).', 400);
+      }
+      const rounded = Math.round(parsed * 100) / 100;
+      markupChanged = Math.abs(rounded - nextMarkup) > 0.001;
+      nextMarkup = rounded;
+    }
+
+    const nextCes =
+      typeof input.enabled_cesate === 'boolean'
+        ? input.enabled_cesate
+          ? 1
+          : 0
+        : existing.enabled_cesate ?? 1;
+    const nextGar =
+      typeof input.enabled_garbagnate === 'boolean'
+        ? input.enabled_garbagnate
+          ? 1
+          : 0
+        : existing.enabled_garbagnate ?? 1;
+    const nextAre =
+      typeof input.enabled_arese === 'boolean'
+        ? input.enabled_arese
+          ? 1
+          : 0
+        : existing.enabled_arese ?? 1;
+
+    await db.run(
+      `UPDATE ds_suppliers
+       SET is_active = ?, default_markup_pct = ?, enabled_cesate = ?, enabled_garbagnate = ?, enabled_arese = ?, updated_at = ?
+       WHERE id = ?`,
+      [nextActive, nextMarkup, nextCes, nextGar, nextAre, now, sourceId]
+    );
+
+    if (markupChanged) {
+      const supplierItems = await db.all<MenuItem>(
+        `SELECT * FROM menu_items
+         WHERE COALESCE(channel, 'point_forno') = ? AND supplier_id = ?`,
+        [BOTTEGA_CHANNEL, sourceId]
+      );
+      for (const it of supplierItems) {
+        const variants = await db.all<BottegaVariantRow>(
+          'SELECT * FROM ds_variants WHERE menu_item_id = ? ORDER BY sort_order ASC',
+          [it.id]
+        );
+        if (variants.length > 0) {
+          const validPrices: number[] = [];
+          for (const v of variants) {
+            if (v.pricing_mode !== 'manual' && v.supplier_price !== null) {
+              const vp = calculateBottegaSellingPrice(v.supplier_price, nextMarkup);
+              await db.run('UPDATE ds_variants SET price = ?, updated_at = ? WHERE id = ?', [
+                vp,
+                now,
+                v.id,
+              ]);
+              if (v.is_active === 1) validPrices.push(vp);
+            } else if (v.is_active === 1 && v.price > 0) {
+              validPrices.push(v.price);
+            }
+          }
+          if (validPrices.length > 0) {
+            const minPrice = Math.min(...validPrices);
+            await db.run(
+              'UPDATE menu_items SET price = ?, markup_pct = ?, updated_at = ? WHERE id = ?',
+              [minPrice, nextMarkup, now, it.id]
+            );
+          } else {
+            await db.run('UPDATE menu_items SET markup_pct = ?, updated_at = ? WHERE id = ?', [
+              nextMarkup,
+              now,
+              it.id,
+            ]);
+          }
+        } else if (it.pricing_mode !== 'manual' && it.supplier_price !== null && it.supplier_price !== undefined) {
+          const nextPrice = calculateBottegaSellingPrice(it.supplier_price, nextMarkup);
+          await db.run(
+            'UPDATE menu_items SET price = ?, markup_pct = ?, updated_at = ? WHERE id = ?',
+            [nextPrice, nextMarkup, now, it.id]
+          );
+        } else {
+          await db.run('UPDATE menu_items SET markup_pct = ?, updated_at = ? WHERE id = ?', [
+            nextMarkup,
+            now,
+            it.id,
+          ]);
+        }
+      }
+    }
+  }
+
+  const all = await getCatalogSources(db, actor);
+  const updated = all.find((s) => s.id === sourceId);
+  if (!updated) throw new AppError('Errore aggiornamento fonte.', 500);
+  return updated;
+}
+
+export async function getUnifiedListino(
+  db: DbClient,
+  actor: AdminSessionUser
+): Promise<UnifiedListinoRow[]> {
+  await ensureSeeded(db);
+  if (actor.role !== 'super_admin' && actor.role !== 'manager') {
+    throw new AppError('Permesso negato: accesso listino riservato a Super Admin o Manager.', 403);
+  }
+
+  const [fornoItems, bottegaItems, catalogSources] = await Promise.all([
+    getMenuItems(db, true, null, 'point_forno'),
+    _getBottegaMenuItems(db, { publicOnly: false }),
+    getCatalogSources(db, actor),
+  ]);
+
+  const sourceMetaMap = new Map(catalogSources.map((s) => [s.id, s]));
+  const rows: UnifiedListinoRow[] = [];
+
+  for (const item of fornoItems) {
+    const isLocal = item.source === 'local';
+    const srcId = isLocal
+      ? `local_${item.owner_location_id || 'cesate'}`
+      : item.source.startsWith('pizzorto_')
+      ? item.source
+      : 'pizzorto_cesate';
+    const srcMeta = sourceMetaMap.get(srcId);
+    const markupPct = isLocal ? 0 : Number(srcMeta?.markup_pct ?? item.markup_pct ?? 0);
+    const basePrice =
+      item.official_price !== null && item.official_price !== undefined
+        ? Number(item.official_price)
+        : Number(item.price);
+    const calculatedPrice = roundCents(basePrice * (1 + markupPct / 100));
+    const sourceLabel = isLocal
+      ? `Esclusiva ${
+          item.owner_location_id === 'garbagnate'
+            ? 'Garbagnate'
+            : item.owner_location_id === 'arese'
+            ? 'Arese'
+            : 'Cesate'
+        }`
+      : srcMeta?.name || item.source;
+
+    rows.push({
+      row_key: item.id,
+      menu_item_id: item.id,
+      variant_id: null,
+      variant_title: null,
+      sku: null,
+      channel: 'point_forno',
+      name: item.name,
+      category: item.category,
+      description: item.description || '',
+      image_url: item.image_url,
+      source_id: srcId,
+      source_label: sourceLabel,
+      base_price: basePrice,
+      source_markup_pct: markupPct,
+      calculated_price: calculatedPrice,
+      selling_price: roundCents(Number(item.price)),
+      pricing_mode: item.pricing_mode === 'manual' ? 'manual' : 'markup_pct',
+      min_stock: Number(item.min_stock ?? 0),
+      is_active: item.is_active === 1,
+      missing_price: item.price <= 0,
+      enabled_locations: item.enabled_locations ?? [],
+      owner_location_id: item.owner_location_id ?? null,
+      updated_at: item.updated_at,
+    });
+  }
+
+  for (const item of bottegaItems) {
+    const srcId = item.supplier_id || 'dropsync';
+    const srcMeta = sourceMetaMap.get(srcId);
+    const markupPct = Number(srcMeta?.markup_pct ?? item.markup_pct ?? 50);
+    const sourceLabel = item.supplier_name || srcMeta?.name || 'Bottega DropSync';
+    const variants = item.variants ?? [];
+
+    if (variants.length > 0) {
+      for (const v of variants) {
+        const basePrice =
+          v.supplier_price !== null && v.supplier_price !== undefined
+            ? Number(v.supplier_price)
+            : null;
+        const calculatedPrice =
+          basePrice !== null ? calculateBottegaSellingPrice(basePrice, markupPct) : null;
+
+        rows.push({
+          row_key: `${item.id}::${v.external_variant_id}`,
+          menu_item_id: item.id,
+          variant_id: v.external_variant_id,
+          variant_title: v.title,
+          sku: v.sku || item.supplier_sku || null,
+          channel: 'bottega_dropship',
+          name: item.name,
+          category: item.category,
+          description: item.description || '',
+          image_url: v.image_url || item.image_url,
+          source_id: srcId,
+          source_label: sourceLabel,
+          base_price: basePrice,
+          source_markup_pct: markupPct,
+          calculated_price: calculatedPrice,
+          selling_price: roundCents(Number(v.price)),
+          pricing_mode: v.pricing_mode === 'manual' ? 'manual' : 'markup_pct',
+          min_stock: Number(v.min_stock ?? 0),
+          is_active: item.is_active === 1 && v.is_active === 1,
+          missing_price: basePrice === null || v.price <= 0,
+          enabled_locations: item.enabled_locations ?? ['cesate', 'garbagnate', 'arese'],
+          owner_location_id: null,
+          updated_at: v.updated_at || item.updated_at,
+        });
+      }
+    } else {
+      const basePrice =
+        item.supplier_price !== null && item.supplier_price !== undefined
+          ? Number(item.supplier_price)
+          : null;
+      const calculatedPrice =
+        basePrice !== null ? calculateBottegaSellingPrice(basePrice, markupPct) : null;
+
+      rows.push({
+        row_key: item.id,
+        menu_item_id: item.id,
+        variant_id: null,
+        variant_title: null,
+        sku: item.supplier_sku || null,
+        channel: 'bottega_dropship',
+        name: item.name,
+        category: item.category,
+        description: item.description || '',
+        image_url: item.image_url,
+        source_id: srcId,
+        source_label: sourceLabel,
+        base_price: basePrice,
+        source_markup_pct: markupPct,
+        calculated_price: calculatedPrice,
+        selling_price: roundCents(Number(item.price)),
+        pricing_mode: item.pricing_mode === 'manual' ? 'manual' : 'markup_pct',
+        min_stock: Number(item.min_stock ?? 0),
+        is_active: item.is_active === 1,
+        missing_price: item.missing_price === 1 || basePrice === null || item.price <= 0,
+        enabled_locations: item.enabled_locations ?? ['cesate', 'garbagnate', 'arese'],
+        owner_location_id: null,
+        updated_at: item.updated_at,
+      });
+    }
+  }
+
+  if (actor.role !== 'super_admin') {
+    return rows.map((row) => ({
+      ...row,
+      base_price: null,
+      source_markup_pct: null,
+      calculated_price: null,
+    }));
+  }
+
+  return rows;
+}
+
+export async function updateUnifiedListinoItem(
+  db: DbClient,
+  actor: AdminSessionUser,
+  input: {
+    menu_item_id: string;
+    variant_id?: string | null;
+    action?: 'recalculate';
+    price?: number;
+    min_stock?: number;
+    is_active?: boolean;
+  }
+): Promise<UnifiedListinoRow> {
+  await ensureSeeded(db);
+  if (actor.role !== 'super_admin') {
+    throw new AppError(
+      'Permesso negato: solo il Super Admin può modificare il listino prezzi e le soglie scorta.',
+      403
+    );
+  }
+
+  const menuItemId = (input.menu_item_id || '').trim();
+  const variantId = input.variant_id ? input.variant_id.trim() : null;
+  if (!menuItemId) {
+    throw new AppError('ID prodotto mancante.', 400);
+  }
+
+  const product = await db.first<MenuItem>('SELECT * FROM menu_items WHERE id = ?', [menuItemId]);
+  if (!product) {
+    throw new AppError('Prodotto non trovato nel listino.', 404);
+  }
+
+  let parsedMinStock: number | undefined;
+  if (input.min_stock !== undefined) {
+    const ms = Number(input.min_stock);
+    if (!Number.isFinite(ms) || !Number.isInteger(ms) || ms < 0 || ms > 100000) {
+      throw new AppError('Giacenza minima non valida (intero >= 0).', 400);
+    }
+    parsedMinStock = ms;
+  }
+
+  let parsedPrice: number | undefined;
+  if (input.price !== undefined) {
+    const p = Number(input.price);
+    if (!Number.isFinite(p) || p < 0 || p > 50000) {
+      throw new AppError('Prezzo vendita non valido (0 – 50.000 €).', 400);
+    }
+    parsedPrice = roundCents(p);
+  }
+
+  const now = nowIso();
+  const isBottega = (product.channel || 'point_forno') === BOTTEGA_CHANNEL;
+
+  if (isBottega && variantId) {
+    const variant = await db.first<BottegaVariantRow>(
+      'SELECT * FROM ds_variants WHERE menu_item_id = ? AND external_variant_id = ?',
+      [menuItemId, variantId]
+    );
+    if (!variant) {
+      throw new AppError('Variante formato non trovata.', 404);
+    }
+
+    const sup = product.supplier_id
+      ? await db.first<BottegaSupplierRow>('SELECT * FROM ds_suppliers WHERE id = ?', [
+          product.supplier_id,
+        ])
+      : null;
+    const markupPct = Number(sup?.default_markup_pct ?? product.markup_pct ?? 50);
+
+    let nextPricingMode = variant.pricing_mode === 'manual' ? 'manual' : 'markup_pct';
+    let nextManualPrice = variant.manual_price ?? null;
+    let nextPrice = Number(variant.price);
+
+    if (input.action === 'recalculate') {
+      if (variant.supplier_price === null || variant.supplier_price === undefined) {
+        throw new AppError('Prezzo base fornitore assente: impossibile ricalcolare.', 400);
+      }
+      nextPricingMode = 'markup_pct';
+      nextManualPrice = null;
+      nextPrice = calculateBottegaSellingPrice(Number(variant.supplier_price), markupPct);
+    } else if (parsedPrice !== undefined) {
+      nextPricingMode = 'manual';
+      nextManualPrice = parsedPrice;
+      nextPrice = parsedPrice;
+    }
+
+    const nextActive =
+      typeof input.is_active === 'boolean' ? (input.is_active ? 1 : 0) : variant.is_active;
+    const nextMinStock = parsedMinStock !== undefined ? parsedMinStock : Number(variant.min_stock ?? 0);
+
+    await db.run(
+      `UPDATE ds_variants
+       SET pricing_mode = ?, manual_price = ?, price = ?, min_stock = ?, is_active = ?, updated_at = ?
+       WHERE id = ?`,
+      [nextPricingMode, nextManualPrice, nextPrice, nextMinStock, nextActive, now, variant.id]
+    );
+
+    const allVariants = await db.all<BottegaVariantRow>(
+      'SELECT * FROM ds_variants WHERE menu_item_id = ?',
+      [menuItemId]
+    );
+    const activePrices = allVariants
+      .filter((v) => v.is_active === 1 && v.price > 0)
+      .map((v) => Number(v.price));
+    const nextParentPrice = activePrices.length > 0 ? Math.min(...activePrices) : product.price;
+    const parentShouldActivate = nextActive === 1 && product.is_active === 0;
+    await db.run(
+      `UPDATE menu_items
+       SET price = ?,
+           is_active = CASE WHEN ? = 1 THEN 1 ELSE is_active END,
+           manual_override = CASE WHEN ? = 1 THEN 0 ELSE manual_override END,
+           updated_at = ?
+       WHERE id = ?`,
+      [nextParentPrice, parentShouldActivate ? 1 : 0, parentShouldActivate ? 1 : 0, now, menuItemId]
+    );
+  } else if (isBottega) {
+    const sup = product.supplier_id
+      ? await db.first<BottegaSupplierRow>('SELECT * FROM ds_suppliers WHERE id = ?', [
+          product.supplier_id,
+        ])
+      : null;
+    const markupPct = Number(sup?.default_markup_pct ?? product.markup_pct ?? 50);
+
+    let nextPricingMode = product.pricing_mode === 'manual' ? 'manual' : 'markup_pct';
+    let nextPrice = Number(product.price);
+    let nextMissing = Number(product.missing_price ?? 0);
+
+    if (input.action === 'recalculate') {
+      if (product.supplier_price === null || product.supplier_price === undefined) {
+        throw new AppError('Prezzo base fornitore assente: impossibile ricalcolare.', 400);
+      }
+      nextPricingMode = 'markup_pct';
+      nextPrice = calculateBottegaSellingPrice(Number(product.supplier_price), markupPct);
+      nextMissing = 0;
+    } else if (parsedPrice !== undefined) {
+      nextPricingMode = 'manual';
+      nextPrice = parsedPrice;
+      nextMissing = parsedPrice > 0 ? 0 : 1;
+    }
+
+    const nextActive =
+      typeof input.is_active === 'boolean' ? (input.is_active ? 1 : 0) : product.is_active;
+    const nextOverride =
+      typeof input.is_active === 'boolean' ? (input.is_active ? 0 : 1) : product.manual_override;
+    const nextMinStock = parsedMinStock !== undefined ? parsedMinStock : Number(product.min_stock ?? 0);
+
+    await db.run(
+      `UPDATE menu_items
+       SET pricing_mode = ?, price = ?, missing_price = ?, min_stock = ?, is_active = ?, manual_override = ?, updated_at = ?
+       WHERE id = ?`,
+      [nextPricingMode, nextPrice, nextMissing, nextMinStock, nextActive, nextOverride, now, menuItemId]
+    );
+  } else {
+    // Canale Menu Forno (listino unico globale)
+    let markupPct = 0;
+    if (product.source !== 'local') {
+      const srcRow = await db.first<{ markup_pct: number }>(
+        'SELECT markup_pct FROM catalog_sources WHERE id = ?',
+        [product.source]
+      );
+      markupPct = Number(srcRow?.markup_pct ?? product.markup_pct ?? 0);
+    }
+
+    const basePrice = Number(product.official_price ?? product.price);
+    let nextPricingMode = product.pricing_mode === 'manual' ? 'manual' : 'markup_pct';
+    let nextPrice = Number(product.price);
+
+    if (input.action === 'recalculate') {
+      nextPricingMode = 'markup_pct';
+      nextPrice = roundCents(basePrice * (1 + markupPct / 100));
+    } else if (parsedPrice !== undefined) {
+      nextPricingMode = 'manual';
+      nextPrice = parsedPrice;
+    }
+
+    const nextActive =
+      typeof input.is_active === 'boolean' ? (input.is_active ? 1 : 0) : product.is_active;
+    const nextOverride =
+      typeof input.is_active === 'boolean' ? (input.is_active ? 0 : 1) : product.manual_override;
+    const nextMinStock = parsedMinStock !== undefined ? parsedMinStock : Number(product.min_stock ?? 0);
+
+    await db.run(
+      `UPDATE menu_items
+       SET pricing_mode = ?, price = ?, markup_pct = ?, min_stock = ?, is_active = ?, manual_override = ?, updated_at = ?
+       WHERE id = ?`,
+      [nextPricingMode, nextPrice, markupPct, nextMinStock, nextActive, nextOverride, now, menuItemId]
+    );
+  }
+
+  const allRows = await getUnifiedListino(db, actor);
+  const targetKey = variantId ? `${menuItemId}::${variantId}` : menuItemId;
+  const updated = allRows.find((r) => r.row_key === targetKey);
+  if (!updated) throw new AppError('Riga listino aggiornata non trovata.', 404);
+  return updated;
+}
+

@@ -31,31 +31,48 @@ export interface MessagingSendResult {
   error: string | null;
 }
 
+export function cleanNotificationEnvValue(value: string | undefined): string {
+  const trimmed = (value || '').trim();
+  if (!trimmed) return '';
+  if (/^x+$/i.test(trimmed)) return '';
+  const lower = trimmed.toLowerCase();
+  if (lower === 'placeholder' || lower === 'changeme' || lower.startsWith('your-')) {
+    return '';
+  }
+  return trimmed;
+}
+
 export function getNotificationCapabilities(
   env: NotificationEnv,
   dbLabReportEmail?: string
 ): NotificationCapabilities {
-  const email_provider = (env.RESEND_API_KEY || '').trim()
+  const email_provider = cleanNotificationEnvValue(env.RESEND_API_KEY)
     ? 'resend'
-    : (env.BREVO_API_KEY || '').trim()
+    : cleanNotificationEnvValue(env.BREVO_API_KEY)
     ? 'brevo'
     : 'none';
 
   const hasTwilioCreds = Boolean(
-    (env.TWILIO_ACCOUNT_SID || '').trim() && (env.TWILIO_AUTH_TOKEN || '').trim()
+    cleanNotificationEnvValue(env.TWILIO_ACCOUNT_SID) &&
+      cleanNotificationEnvValue(env.TWILIO_AUTH_TOKEN)
   );
 
   const sms_provider =
-    hasTwilioCreds && Boolean((env.TWILIO_FROM_SMS || '').trim()) ? 'twilio' : 'none';
+    hasTwilioCreds && Boolean(cleanNotificationEnvValue(env.TWILIO_FROM_SMS)) ? 'twilio' : 'none';
 
   const whatsapp_provider =
-    hasTwilioCreds && Boolean((env.TWILIO_FROM_WHATSAPP || '').trim())
+    hasTwilioCreds && Boolean(cleanNotificationEnvValue(env.TWILIO_FROM_WHATSAPP))
       ? 'twilio'
-      : Boolean((env.WHATSAPP_CLOUD_TOKEN || '').trim() && (env.WHATSAPP_PHONE_NUMBER_ID || '').trim())
+      : Boolean(
+          cleanNotificationEnvValue(env.WHATSAPP_CLOUD_TOKEN) &&
+            cleanNotificationEnvValue(env.WHATSAPP_PHONE_NUMBER_ID)
+        )
       ? 'whatsapp_cloud'
       : 'none';
 
-  const lab_report_email = (dbLabReportEmail || env.LAB_REPORT_EMAIL || '').trim();
+  const lab_report_email = (
+    cleanNotificationEnvValue(dbLabReportEmail) || cleanNotificationEnvValue(env.LAB_REPORT_EMAIL)
+  ).trim();
 
   return {
     email_provider,
@@ -100,9 +117,10 @@ export async function sendRealEmail(
   }
 
   const from =
-    (env.EMAIL_FROM || '').trim() || "Pizz'Orto Point <ordini@pizzortocesate.phoenixonline.it>";
+    cleanNotificationEnvValue(env.EMAIL_FROM) ||
+    "Pizz'Orto Point <ordini@pizzortocesate.phoenixonline.it>";
 
-  const resendKey = (env.RESEND_API_KEY || '').trim();
+  const resendKey = cleanNotificationEnvValue(env.RESEND_API_KEY);
   if (resendKey) {
     try {
       const res = await fetch('https://api.resend.com/emails', {
@@ -144,7 +162,7 @@ export async function sendRealEmail(
     }
   }
 
-  const brevoKey = (env.BREVO_API_KEY || '').trim();
+  const brevoKey = cleanNotificationEnvValue(env.BREVO_API_KEY);
   if (brevoKey) {
     try {
       const senderMatch = from.match(/^(.*)<([^>]+)>$/);
@@ -215,10 +233,10 @@ export async function sendRealSmsOrWhatsapp(
   }
 
   const results: MessagingSendResult[] = [];
-  const twilioSid = (env.TWILIO_ACCOUNT_SID || '').trim();
-  const twilioToken = (env.TWILIO_AUTH_TOKEN || '').trim();
-  const twilioSmsFrom = (env.TWILIO_FROM_SMS || '').trim();
-  const twilioWaFrom = (env.TWILIO_FROM_WHATSAPP || '').trim();
+  const twilioSid = cleanNotificationEnvValue(env.TWILIO_ACCOUNT_SID);
+  const twilioToken = cleanNotificationEnvValue(env.TWILIO_AUTH_TOKEN);
+  const twilioSmsFrom = cleanNotificationEnvValue(env.TWILIO_FROM_SMS);
+  const twilioWaFrom = cleanNotificationEnvValue(env.TWILIO_FROM_WHATSAPP);
 
   const basicAuth =
     twilioSid && twilioToken ? btoa(`${twilioSid}:${twilioToken}`) : '';
@@ -307,13 +325,13 @@ export async function sendRealSmsOrWhatsapp(
       });
     }
   } else {
-    const waToken = (env.WHATSAPP_CLOUD_TOKEN || '').trim();
-    const waPhoneId = (env.WHATSAPP_PHONE_NUMBER_ID || '').trim();
+    const waToken = cleanNotificationEnvValue(env.WHATSAPP_CLOUD_TOKEN);
+    const waPhoneId = cleanNotificationEnvValue(env.WHATSAPP_PHONE_NUMBER_ID);
     if (waToken && waPhoneId) {
       try {
         const waDigits = normalizedPhone.replace(/^\+/, '');
-        const templateName = (env.WHATSAPP_TEMPLATE_NAME || '').trim();
-        const templateLang = (env.WHATSAPP_TEMPLATE_LANG || 'it').trim();
+        const templateName = cleanNotificationEnvValue(env.WHATSAPP_TEMPLATE_NAME);
+        const templateLang = cleanNotificationEnvValue(env.WHATSAPP_TEMPLATE_LANG) || 'it';
 
         const payload = templateName
           ? {

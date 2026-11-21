@@ -14,6 +14,7 @@ import {
   CreditCard,
   Download,
   Edit3,
+  Info,
   Lock,
   LogOut,
   Mail,
@@ -23,11 +24,15 @@ import {
   QrCode,
   RefreshCw,
   RotateCcw,
+  Save,
   Search,
   Send,
   Shield,
+  ShoppingBag,
+  Tag,
   Trash2,
   Truck,
+  Upload,
   UserCheck,
   Users,
 } from 'lucide-react';
@@ -36,7 +41,9 @@ import type {
   AdminSessionUser,
   AdminUserRow,
   AvailabilityResponse,
+  BottegaSyncLogRow,
   CalendarOverrideRow,
+  CatalogSourceRow,
   CustomerRow,
   LabReportResponse,
   LocationId,
@@ -46,8 +53,11 @@ import type {
   PublicSettings,
   StoreHoursRow,
   SyncLogRow,
+  UnifiedListinoRow,
 } from '../../shared/types';
-import { api, formatEuro, type AdminNotificationOverview } from '../lib/api';
+import { sanitizeCsvCell } from '../../shared/security';
+import { api, formatEuro, setAdminUnauthorizedHandler, type AdminNotificationOverview } from '../lib/api';
+import { BottegaAdminSection } from './BottegaAdminSection';
 
 interface AdminPanelProps {
   locations: LocationRow[];
@@ -78,6 +88,7 @@ const MONTHS_IT = [
 const ROLE_LABELS: Record<AdminRole, string> = {
   super_admin: 'Super Admin',
   manager: 'Manager di Sede',
+  warehouse: 'Magazzino Hub',
   staff: 'Dipendente Sede',
   lab: 'Laboratorio Centrale',
 };
@@ -90,7 +101,14 @@ const STATUS_LABEL_IT: Record<OrderStatus, string> = {
   cancelled: 'Annullato',
 };
 
-type AdminTab = 'report' | 'calendar' | 'catalog' | 'qr_customers' | 'users';
+type AdminTab =
+  | 'report'
+  | 'bottega'
+  | 'calendar'
+  | 'catalog'
+  | 'listino'
+  | 'qr_customers'
+  | 'users';
 
 export const AdminPanel: React.FC<AdminPanelProps> = ({
   locations,
@@ -101,16 +119,16 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   overridesByLocation,
   onDataChanged,
 }) => {
-  const [pin, setPin] = useState(() => sessionStorage.getItem('pizzorto_admin_pin') || '');
   const [actor, setActor] = useState<AdminSessionUser | null>(null);
   const [pinInput, setPinInput] = useState('');
   const [authError, setAuthError] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<AdminTab>('report');
+  const [staffChannel, setStaffChannel] = useState<'forno' | 'bottega'>('forno');
+  const [warehouseChannel, setWarehouseChannel] = useState<'bottega' | 'forno'>('bottega');
 
   // Location selectors (super_admin can switch; manager/staff locked to actor.location_id)
   const [reportLocation, setReportLocation] = useState<LocationId | 'all'>('all');
   const [calLocationId, setCalLocationId] = useState<LocationId>('cesate');
-  const [catalogLocationId, setCatalogLocationId] = useState<LocationId>('cesate');
 
   // Report / Orders state
   const [reportDate, setReportDate] = useState('');
@@ -141,15 +159,35 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const [overrideNote, setOverrideNote] = useState('');
   const [overrideSlots, setOverrideSlots] = useState('10:00 - 13:00, 17:00 - 19:30');
 
-  // Sync & Catalog state
+  // Sync & Catalog Sources state
+  const [catalogSources, setCatalogSources] = useState<CatalogSourceRow[]>([]);
   const [syncLogs, setSyncLogs] = useState<SyncLogRow[]>([]);
+  const [bottegaSyncLogs, setBottegaSyncLogs] = useState<BottegaSyncLogRow[]>([]);
   const [syncRunning, setSyncRunning] = useState(false);
+  const [savingSourceId, setSavingSourceId] = useState<string | null>(null);
+  const [markupDrafts, setMarkupDrafts] = useState<Record<string, string>>({});
   const [syncFeedback, setSyncFeedback] = useState<string | null>(null);
-  const [catalogSearch, setCatalogSearch] = useState('');
-  const [catalogFilter, setCatalogFilter] = useState<'all' | 'active' | 'inactive' | 'local'>('all');
-  const [priceDrafts, setPriceDrafts] = useState<Record<string, string>>({});
-  const [savingItemId, setSavingItemId] = useState<string | null>(null);
   const [catalogFeedback, setCatalogFeedback] = useState<string | null>(null);
+
+  // Manual JSON/CSV fallback import state (moved to Catalogo & Sync)
+  const [importFormat, setImportFormat] = useState<'json' | 'csv'>('json');
+  const [importSupplierName, setImportSupplierName] = useState('Macchia del Barone');
+  const [importText, setImportText] = useState('');
+  const [importRunning, setImportRunning] = useState(false);
+
+  // Global Unified Listino state
+  const [listinoItems, setListinoItems] = useState<UnifiedListinoRow[]>([]);
+  const [loadingListino, setLoadingListino] = useState(false);
+  const [listinoSearch, setListinoSearch] = useState('');
+  const [listinoSourceFilter, setListinoSourceFilter] = useState<string>('all');
+  const [listinoCategoryFilter, setListinoCategoryFilter] = useState<string>('all');
+  const [listinoStatusFilter, setListinoStatusFilter] = useState<
+    'all' | 'active' | 'inactive' | 'custom' | 'missing_price'
+  >('all');
+  const [listinoPriceDrafts, setListinoPriceDrafts] = useState<Record<string, string>>({});
+  const [listinoMinStockDrafts, setListinoMinStockDrafts] = useState<Record<string, string>>({});
+  const [savingListinoKey, setSavingListinoKey] = useState<string | null>(null);
+  const [listinoFeedback, setListinoFeedback] = useState<string | null>(null);
 
   const [newProdName, setNewProdName] = useState('');
   const [newProdCategory, setNewProdCategory] = useState('Il Nostro Pane Speciale');
@@ -197,33 +235,50 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     return map;
   }, [locations]);
 
-  // Verify PIN on mount/change
-  useEffect(() => {
-    if (!pin) {
-      setActor(null);
-      return;
+  const applyActorDefaults = (user: AdminSessionUser) => {
+    setActor(user);
+    setStaffChannel('forno');
+    setWarehouseChannel('bottega');
+    if (user.location_id) {
+      setReportLocation(user.location_id);
+      setCalLocationId(user.location_id);
+      setNewProdOwnerLoc(user.location_id);
+      setUserLocInput(user.location_id);
+    } else {
+      setReportLocation('all');
     }
+    setActiveTab('report');
+  };
+
+  // Restore cookie-based admin session on mount & handle expired/401 sessions cleanly
+  useEffect(() => {
+    setAdminUnauthorizedHandler(() => {
+      setActor(null);
+      setReport(null);
+      setAdminUsers([]);
+      setCustomers([]);
+      setNotifOverview(null);
+      setBatchFeedback(null);
+      setAuthError('Sessione scaduta o non valida. Reinserisci il PIN.');
+    });
+
     api.admin
-      .verify(pin)
+      .getSession()
       .then((res) => {
-        setActor(res.user);
-        if (res.user.location_id) {
-          setReportLocation(res.user.location_id);
-          setCalLocationId(res.user.location_id);
-          setCatalogLocationId(res.user.location_id);
-          setNewProdOwnerLoc(res.user.location_id);
-          setUserLocInput(res.user.location_id);
+        if (res.authenticated && res.user) {
+          applyActorDefaults(res.user);
         } else {
-          setReportLocation('all');
+          setActor(null);
         }
-        setActiveTab('report');
       })
       .catch(() => {
-        sessionStorage.removeItem('pizzorto_admin_pin');
-        setPin('');
         setActor(null);
       });
-  }, [pin]);
+
+    return () => {
+      setAdminUnauthorizedHandler(null);
+    };
+  }, []);
 
   // Sync default report date from availability
   useEffect(() => {
@@ -242,10 +297,10 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   }, [hoursByLocation, calLocationId]);
 
   const loadReport = async (targetDate: string, targetLoc: LocationId | 'all') => {
-    if (!authenticated || !pin || !targetDate) return;
+    if (!authenticated || !targetDate) return;
     setLoadingReport(true);
     try {
-      const data = await api.admin.getReport(pin, targetDate, targetLoc);
+      const data = await api.admin.getReport(targetDate, targetLoc);
       setReport(data);
     } catch (err) {
       setBatchFeedback(err instanceof Error ? err.message : 'Errore caricamento report');
@@ -257,21 +312,21 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   useEffect(() => {
     if (authenticated && activeTab === 'report' && reportDate) {
       const effectiveLoc: LocationId | 'all' =
-        actor?.role === 'lab'
+        actor?.role === 'lab' || actor?.role === 'warehouse'
           ? 'all'
-          : actor?.location_id
-          ? actor.location_id
+          : actor?.role === 'staff'
+          ? actor.location_id || 'cesate'
           : reportLocation;
       loadReport(reportDate, effectiveLoc);
     }
   }, [authenticated, activeTab, reportDate, reportLocation, actor]);
 
   useEffect(() => {
-    if (!authenticated || !pin || !actor) return;
+    if (!authenticated || !actor) return;
 
-    if (activeTab === 'report' && (actor.role === 'super_admin' || actor.role === 'manager')) {
+    if (activeTab === 'report' && actor.role === 'super_admin') {
       api.admin
-        .getNotificationsConfig(pin)
+        .getNotificationsConfig()
         .then((res) => {
           setNotifOverview(res);
           setLabEmailInput(res.notification_capabilities.lab_report_email || '');
@@ -280,19 +335,48 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     }
 
     if (activeTab === 'catalog' && (actor.role === 'super_admin' || actor.role === 'manager')) {
-      api.admin.getSyncLogs(pin).then((r) => setSyncLogs(r.logs)).catch(console.error);
+      api.admin
+        .getSyncLogs()
+        .then((r) => {
+          setSyncLogs(r.logs);
+          if (r.bottega_logs) setBottegaSyncLogs(r.bottega_logs);
+        })
+        .catch(console.error);
+      api.admin
+        .getCatalogSources()
+        .then((r) => {
+          setCatalogSources(r.sources);
+          if (r.bottega_logs) setBottegaSyncLogs(r.bottega_logs);
+        })
+        .catch(console.error);
+    }
+
+    if (activeTab === 'listino' && (actor.role === 'super_admin' || actor.role === 'manager')) {
+      setLoadingListino(true);
+      api.admin
+        .getListino()
+        .then((r) => setListinoItems(r.items))
+        .catch((err) =>
+          setListinoFeedback(err instanceof Error ? err.message : 'Errore caricamento listino')
+        )
+        .finally(() => setLoadingListino(false));
     }
 
     if (activeTab === 'users' && (actor.role === 'super_admin' || actor.role === 'manager')) {
-      api.admin.getUsers(pin).then((r) => setAdminUsers(r.users)).catch(console.error);
+      api.admin.getUsers().then((r) => setAdminUsers(r.users)).catch(console.error);
     }
 
     if (
       activeTab === 'qr_customers' &&
       (actor.role === 'super_admin' || actor.role === 'manager')
     ) {
-      api.admin.getCustomers(pin).then((r) => setCustomers(r.customers)).catch(console.error);
+      api.admin.getCustomers().then((r) => setCustomers(r.customers)).catch(console.error);
+    }
 
+    if (
+      activeTab === 'calendar' &&
+      (actor.role === 'super_admin' || actor.role === 'manager')
+    ) {
       let cancelled = false;
       const generateAllQrs = async () => {
         const nextUrls: Record<LocationId, string> = { cesate: '', garbagnate: '', arese: '' };
@@ -365,29 +449,27 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         cancelled = true;
       };
     }
-  }, [authenticated, activeTab, pin, actor, locations, qrUrls]);
+  }, [authenticated, activeTab, actor, locations, qrUrls]);
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     setAuthError(null);
     try {
       const res = await api.admin.verify(pinInput);
-      sessionStorage.setItem('pizzorto_admin_pin', pinInput);
-      setPin(pinInput);
       setPinInput('');
-      setActor(res.user);
+      applyActorDefaults(res.user);
     } catch (err) {
       setAuthError(err instanceof Error ? err.message : 'PIN non valido');
     }
   };
 
-  const handleLogout = () => {
-    sessionStorage.removeItem('pizzorto_admin_pin');
-    setPin('');
+  const handleLogout = async () => {
+    await api.admin.logout().catch(() => {});
     setActor(null);
     setReport(null);
     setAdminUsers([]);
     setCustomers([]);
+    setNotifOverview(null);
     setBatchFeedback(null);
   };
 
@@ -396,8 +478,12 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     setBatchFeedback(null);
     try {
       const effectiveLoc: LocationId | 'all' =
-        actor?.location_id ?? reportLocation;
-      const res = await api.admin.updateBatchStatus(pin, {
+        actor?.role === 'staff' || actor?.role === 'manager'
+          ? actor.location_id || 'cesate'
+          : reportLocation;
+      const reloadLoc: LocationId | 'all' =
+        actor?.role === 'staff' ? actor.location_id || 'cesate' : reportLocation;
+      const res = await api.admin.updateBatchStatus({
         pickup_date: reportDate,
         status,
         order_id: orderId,
@@ -416,10 +502,10 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       } else {
         setBatchFeedback(`Aggiornati ${res.updated_count} ordini.`);
       }
-      await loadReport(reportDate, effectiveLoc);
-      if (actor?.role === 'super_admin' || actor?.role === 'manager') {
+      await loadReport(reportDate, reloadLoc);
+      if (actor?.role === 'super_admin') {
         api.admin
-          .getNotificationsConfig(pin)
+          .getNotificationsConfig()
           .then((cfg) => setNotifOverview(cfg))
           .catch(() => {});
       }
@@ -433,7 +519,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     setNotifFeedback(null);
     setSavingNotifSettings(true);
     try {
-      const res = await api.admin.updateNotificationsSettings(pin, {
+      const res = await api.admin.updateNotificationsSettings({
         lab_report_email: labEmailInput.trim(),
       });
       setNotifOverview({
@@ -460,10 +546,10 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     setNotifFeedback(null);
     setDispatchingLabReport(true);
     try {
-      const res = await api.admin.sendLabReportNow(pin, {
+      const res = await api.admin.sendLabReportNow({
         pickup_date: reportDate || undefined,
       });
-      const cfg = await api.admin.getNotificationsConfig(pin);
+      const cfg = await api.admin.getNotificationsConfig();
       setNotifOverview(cfg);
       if (res.log.status === 'sent') {
         setNotifFeedback(
@@ -492,7 +578,11 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
 
   const handleExportCsv = () => {
     if (!report) return;
-    const hidePrices = report.hide_prices || actor?.role === 'lab';
+    const hidePrices =
+      report.hide_prices ||
+      actor?.role === 'lab' ||
+      actor?.role === 'warehouse' ||
+      actor?.role === 'staff';
     const headers = hidePrices
       ? ['Prodotto', 'Categoria', 'Cesate', 'Garbagnate', 'Arese', 'Totale Pezzi', 'Numero Ordini']
       : ['Prodotto', 'Categoria', 'Cesate', 'Garbagnate', 'Arese', 'Totale Pezzi', 'Numero Ordini', 'Valore EUR'];
@@ -512,7 +602,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         return hidePrices ? base : [...base, i.total_revenue.toFixed(2)];
       }),
     ];
-    const csv = rows.map((r) => r.map((c) => `"${c.replace(/"/g, '""')}"`).join(',')).join('\n');
+    const csv = rows.map((r) => r.map((c) => sanitizeCsvCell(c)).join(',')).join('\n');
     const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -526,7 +616,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     setSavingHours(true);
     setHoursSavedMsg(null);
     try {
-      await api.admin.updateHours(pin, calLocationId, editableHours);
+      await api.admin.updateHours(calLocationId, editableHours);
       await onDataChanged();
       const locName = locationMap.get(calLocationId)?.short_name || calLocationId;
       setHoursSavedMsg(`Orari settimanali salvati per ${locName} e calendario aggiornato.`);
@@ -594,7 +684,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       .split(',')
       .map((s) => s.trim())
       .filter(Boolean);
-    await api.admin.saveCalendarOverride(pin, {
+    await api.admin.saveCalendarOverride({
       location_id: calLocationId,
       date: selectedCalDate,
       is_open: overrideIsOpen,
@@ -605,49 +695,133 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   };
 
   const handleDeleteOverride = async (date: string) => {
-    await api.admin.deleteCalendarOverride(pin, calLocationId, date);
+    await api.admin.deleteCalendarOverride(calLocationId, date);
     await onDataChanged();
   };
 
-  const handleRunManualSync = async () => {
+  const loadCatalogData = async () => {
+    const [logsRes, sourcesRes] = await Promise.all([
+      api.admin.getSyncLogs(),
+      api.admin.getCatalogSources(),
+    ]);
+    setSyncLogs(logsRes.logs);
+    setCatalogSources(sourcesRes.sources);
+    setBottegaSyncLogs(sourcesRes.bottega_logs || logsRes.bottega_logs || []);
+  };
+
+  const loadListinoData = async () => {
+    setLoadingListino(true);
+    try {
+      const res = await api.admin.getListino();
+      setListinoItems(res.items);
+    } catch (err) {
+      setListinoFeedback(err instanceof Error ? err.message : 'Errore caricamento listino');
+    } finally {
+      setLoadingListino(false);
+    }
+  };
+
+  const handleRunUnifiedSync = async (
+    target: 'all' | 'forno' | 'dropsync' = 'all',
+    fullReconcile = false
+  ) => {
     setSyncRunning(true);
     setSyncFeedback(null);
     try {
-      const res = await api.admin.runSync(pin);
+      const res = await api.admin.runSync(target, fullReconcile);
       setSyncLogs(res.logs);
+      if (res.bottega_logs) setBottegaSyncLogs(res.bottega_logs);
+      if (res.sources) setCatalogSources(res.sources);
       await onDataChanged();
-      setSyncFeedback(
-        `Sincronizzazione completata: +${res.sync_log.added_count} aggiunti, ${res.sync_log.reactivated_count} riattivati, ${res.sync_log.deactivated_count} disattivati.`
-      );
+      const parts: string[] = [];
+      if (res.sync_log) {
+        parts.push(
+          `pizzorto.it: +${res.sync_log.added_count} aggiunti, ${res.sync_log.reactivated_count} riattivati, ${res.sync_log.deactivated_count} disattivati`
+        );
+      }
+      if (res.bottega_sync_log) {
+        parts.push(
+          `DropSync: +${res.bottega_sync_log.added_count} nuovi, ${res.bottega_sync_log.updated_count} aggiornati, ${res.bottega_sync_log.deactivated_count} rimossi${
+            res.bottega_sync_log.missing_price_count > 0
+              ? `, ${res.bottega_sync_log.missing_price_count} prezzi mancanti`
+              : ''
+          }`
+        );
+      }
+      setSyncFeedback(`Sincronizzazione completata (${parts.join(' · ')}).`);
     } catch (err) {
-      setSyncFeedback(err instanceof Error ? err.message : 'Errore sync');
+      setSyncFeedback(err instanceof Error ? err.message : 'Errore sincronizzazione');
     } finally {
       setSyncRunning(false);
     }
   };
 
-  const handleToggleSource = async (
-    which: 'cesate' | 'arese' | 'garbagnate',
-    nextValue: boolean
+  const handleUpdateCatalogSource = async (
+    sourceId: string,
+    patch: {
+      is_active?: boolean;
+      markup_pct?: number;
+      enabled_cesate?: boolean;
+      enabled_garbagnate?: boolean;
+      enabled_arese?: boolean;
+    }
   ) => {
-    if (!settings) return;
-    setSyncRunning(true);
+    setSavingSourceId(sourceId);
     setSyncFeedback(null);
     try {
-      const res = await api.admin.updateSyncSources(pin, {
-        sync_source_cesate: which === 'cesate' ? nextValue : settings.sync_source_cesate,
-        sync_source_arese: which === 'arese' ? nextValue : settings.sync_source_arese,
-        sync_source_garbagnate:
-          which === 'garbagnate' ? nextValue : settings.sync_source_garbagnate,
-        run_sync_now: true,
-      });
-      setSyncLogs(res.logs);
+      const res = await api.admin.updateCatalogSource({ id: sourceId, ...patch });
+      setCatalogSources(res.sources);
+      if (patch.markup_pct !== undefined) {
+        setMarkupDrafts((prev) => {
+          const next = { ...prev };
+          delete next[sourceId];
+          return next;
+        });
+      }
       await onDataChanged();
-      setSyncFeedback('Fonti pizzorto.it aggiornate e catalogo sincronizzato.');
+      setSyncFeedback(
+        patch.markup_pct !== undefined
+          ? `Fonte "${res.source.name}" aggiornata (+${res.source.markup_pct}%). I prezzi non Custom sono stati ricalcolati.`
+          : `Impostazioni vetrina e stato import salvati per "${res.source.name}".`
+      );
     } catch (err) {
-      setSyncFeedback(err instanceof Error ? err.message : 'Errore aggiornamento fonti');
+      setSyncFeedback(err instanceof Error ? err.message : 'Errore aggiornamento fonte');
     } finally {
-      setSyncRunning(false);
+      setSavingSourceId(null);
+    }
+  };
+
+  const handleSaveSourceMarkup = async (source: CatalogSourceRow) => {
+    const raw = markupDrafts[source.id];
+    if (raw === undefined) return;
+    const parsed = Number.parseFloat(raw.replace(',', '.'));
+    if (!Number.isFinite(parsed) || parsed < 0 || parsed > 500) {
+      setSyncFeedback('Inserisci un ricarico % valido compreso tra 0 e 500.');
+      return;
+    }
+    await handleUpdateCatalogSource(source.id, { markup_pct: parsed });
+  };
+
+  const handleManualCatalogImport = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!importText.trim()) return;
+    setImportRunning(true);
+    setSyncFeedback(null);
+    try {
+      const res = await api.admin.bottega.manualImport({
+        format: importFormat,
+        payload: importText,
+        supplier_name: importSupplierName.trim() || 'Fornitore Manuale',
+      });
+      setImportText('');
+      await Promise.all([loadCatalogData(), onDataChanged()]);
+      setSyncFeedback(
+        `Import manuale completato (+${res.sync_log.added_count} nuovi, ${res.sync_log.updated_count} aggiornati).`
+      );
+    } catch (err) {
+      setSyncFeedback(err instanceof Error ? err.message : 'Errore importazione manuale');
+    } finally {
+      setImportRunning(false);
     }
   };
 
@@ -656,7 +830,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     setCatalogFeedback(null);
     try {
       const targetOwner = actor?.role === 'manager' && actor.location_id ? actor.location_id : newProdOwnerLoc;
-      await api.admin.saveLocalProduct(pin, {
+      await api.admin.saveLocalProduct({
         name: newProdName,
         category: newProdCategory,
         description: newProdDesc,
@@ -669,104 +843,172 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       setNewProdDesc('');
       setNewProdImageUrl('');
       setCatalogFeedback(`Prodotto esclusivo salvato per la sede ${locationMap.get(targetOwner)?.short_name || targetOwner}.`);
-      await onDataChanged();
+      await Promise.all([loadCatalogData(), onDataChanged()]);
     } catch (err) {
       setCatalogFeedback(err instanceof Error ? err.message : 'Errore salvataggio prodotto');
     }
   };
 
-  const handleToggleLocationProduct = async (item: MenuItem, nextEnabled: boolean) => {
-    setSavingItemId(item.id);
-    setCatalogFeedback(null);
-    try {
-      await api.admin.updateLocationMenuConfig(pin, {
-        location_id: catalogLocationId,
-        menu_item_id: item.id,
-        is_enabled: nextEnabled,
-      });
-      await onDataChanged();
-    } catch (err) {
-      setCatalogFeedback(err instanceof Error ? err.message : 'Errore aggiornamento stato prodotto');
-    } finally {
-      setSavingItemId(null);
-    }
+  const replaceListinoRow = (updated: UnifiedListinoRow) => {
+    setListinoItems((prev) => prev.map((r) => (r.row_key === updated.row_key ? updated : r)));
   };
 
-  const handleSaveCustomPrice = async (item: MenuItem) => {
-    const key = `${catalogLocationId}:${item.id}`;
-    const raw = priceDrafts[key];
+  const handleSaveListinoPrice = async (row: UnifiedListinoRow) => {
+    const raw = listinoPriceDrafts[row.row_key];
     if (raw === undefined) return;
     const parsed = Number.parseFloat(raw.replace(',', '.'));
-    if (Number.isNaN(parsed) || parsed < 0) {
-      setCatalogFeedback('Inserisci un prezzo valido.');
+    if (!Number.isFinite(parsed) || parsed < 0 || parsed > 50000) {
+      setListinoFeedback('Inserisci un prezzo vendita valido (€ >= 0).');
       return;
     }
-    setSavingItemId(item.id);
-    setCatalogFeedback(null);
+    setSavingListinoKey(row.row_key);
+    setListinoFeedback(null);
     try {
-      await api.admin.updateLocationMenuConfig(pin, {
-        location_id: catalogLocationId,
-        menu_item_id: item.id,
-        custom_price: parsed,
+      const res = await api.admin.updateListinoItem({
+        menu_item_id: row.menu_item_id,
+        variant_id: row.variant_id,
+        price: parsed,
       });
-      setPriceDrafts((prev) => {
+      replaceListinoRow(res.item);
+      setListinoPriceDrafts((prev) => {
         const next = { ...prev };
-        delete next[key];
+        delete next[row.row_key];
         return next;
       });
-      setCatalogFeedback(`Prezzo aggiornato per "${item.name}" su ${locationMap.get(catalogLocationId)?.short_name || catalogLocationId}.`);
+      setListinoFeedback(
+        `Prezzo Custom salvato (${formatEuro(res.item.selling_price)}) per "${row.name}${row.variant_title ? ` · ${row.variant_title}` : ''}".`
+      );
       await onDataChanged();
     } catch (err) {
-      setCatalogFeedback(err instanceof Error ? err.message : 'Errore salvataggio prezzo');
+      setListinoFeedback(err instanceof Error ? err.message : 'Errore salvataggio prezzo');
     } finally {
-      setSavingItemId(null);
+      setSavingListinoKey(null);
     }
   };
 
-  const handleRealignPrice = async (item: MenuItem) => {
-    setSavingItemId(item.id);
-    setCatalogFeedback(null);
+  const handleRecalculateListinoPrice = async (row: UnifiedListinoRow) => {
+    setSavingListinoKey(row.row_key);
+    setListinoFeedback(null);
     try {
-      await api.admin.updateLocationMenuConfig(pin, {
-        location_id: catalogLocationId,
-        menu_item_id: item.id,
-        realign_price: true,
+      const res = await api.admin.updateListinoItem({
+        menu_item_id: row.menu_item_id,
+        variant_id: row.variant_id,
+        action: 'recalculate',
       });
-      setPriceDrafts((prev) => {
+      replaceListinoRow(res.item);
+      setListinoPriceDrafts((prev) => {
         const next = { ...prev };
-        delete next[`${catalogLocationId}:${item.id}`];
+        delete next[row.row_key];
         return next;
       });
-      setCatalogFeedback(`"${item.name}" riallineato al prezzo Pizz'Orto (${formatEuro(item.official_price ?? item.price)}).`);
+      setListinoFeedback(
+        `Prezzo di "${row.name}${row.variant_title ? ` · ${row.variant_title}` : ''}" ricalcolato a ${formatEuro(res.item.selling_price)} (+${res.item.source_markup_pct}%).`
+      );
       await onDataChanged();
     } catch (err) {
-      setCatalogFeedback(err instanceof Error ? err.message : 'Errore riallineamento prezzo');
+      setListinoFeedback(err instanceof Error ? err.message : 'Errore ricalcolo prezzo');
     } finally {
-      setSavingItemId(null);
+      setSavingListinoKey(null);
     }
   };
 
-  const filteredCatalog = useMemo(() => {
-    return menu.filter((item) => {
-      // Exclusive product of another location shouldn't be shown for another location's config
-      if (item.owner_location_id && item.owner_location_id !== catalogLocationId) return false;
+  const handleSaveListinoMinStock = async (row: UnifiedListinoRow) => {
+    const raw = listinoMinStockDrafts[row.row_key];
+    if (raw === undefined) return;
+    const parsed = Number.parseInt(raw, 10);
+    if (!Number.isFinite(parsed) || parsed < 0 || parsed > 100000) {
+      setListinoFeedback('Inserisci una giacenza minima valida (numero intero >= 0).');
+      return;
+    }
+    setSavingListinoKey(row.row_key);
+    setListinoFeedback(null);
+    try {
+      const res = await api.admin.updateListinoItem({
+        menu_item_id: row.menu_item_id,
+        variant_id: row.variant_id,
+        min_stock: parsed,
+      });
+      replaceListinoRow(res.item);
+      setListinoMinStockDrafts((prev) => {
+        const next = { ...prev };
+        delete next[row.row_key];
+        return next;
+      });
+      setListinoFeedback(
+        `Giacenza minima impostata a ${res.item.min_stock} pz per "${row.name}${row.variant_title ? ` · ${row.variant_title}` : ''}".`
+      );
+      await onDataChanged();
+    } catch (err) {
+      setListinoFeedback(err instanceof Error ? err.message : 'Errore salvataggio giacenza minima');
+    } finally {
+      setSavingListinoKey(null);
+    }
+  };
 
-      const cfg = item.location_configs?.[catalogLocationId];
-      const enabledHere = cfg ? cfg.is_enabled && item.is_active === 1 : item.is_active === 1;
+  const handleToggleListinoActive = async (row: UnifiedListinoRow) => {
+    setSavingListinoKey(row.row_key);
+    setListinoFeedback(null);
+    try {
+      const res = await api.admin.updateListinoItem({
+        menu_item_id: row.menu_item_id,
+        variant_id: row.variant_id,
+        is_active: !row.is_active,
+      });
+      replaceListinoRow(res.item);
+      setListinoFeedback(
+        `"${row.name}${row.variant_title ? ` · ${row.variant_title}` : ''}" impostato su ${res.item.is_active ? 'Ordinabile' : 'Disattivo'}.`
+      );
+      await onDataChanged();
+    } catch (err) {
+      setListinoFeedback(err instanceof Error ? err.message : 'Errore cambio stato articolo');
+    } finally {
+      setSavingListinoKey(null);
+    }
+  };
 
-      if (catalogFilter === 'active' && !enabledHere) return false;
-      if (catalogFilter === 'inactive' && enabledHere) return false;
-      if (catalogFilter === 'local' && item.source !== 'local') return false;
-      if (catalogSearch.trim()) {
-        const q = catalogSearch.toLowerCase();
-        return (
+  const listinoSourceOptions = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const r of listinoItems) {
+      if (!map.has(r.source_id)) map.set(r.source_id, r.source_label);
+    }
+    return Array.from(map.entries()).map(([id, label]) => ({ id, label }));
+  }, [listinoItems]);
+
+  const listinoCategoryOptions = useMemo(() => {
+    const set = new Set<string>();
+    for (const r of listinoItems) {
+      if (r.category) set.add(r.category);
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b, 'it'));
+  }, [listinoItems]);
+
+  const filteredListino = useMemo(() => {
+    const q = listinoSearch.trim().toLowerCase();
+    return listinoItems.filter((item) => {
+      if (listinoSourceFilter !== 'all' && item.source_id !== listinoSourceFilter) return false;
+      if (listinoCategoryFilter !== 'all' && item.category !== listinoCategoryFilter) return false;
+      if (listinoStatusFilter === 'active' && !item.is_active) return false;
+      if (listinoStatusFilter === 'inactive' && item.is_active) return false;
+      if (listinoStatusFilter === 'custom' && item.pricing_mode !== 'manual') return false;
+      if (listinoStatusFilter === 'missing_price' && !item.missing_price) return false;
+      if (q) {
+        const match =
           item.name.toLowerCase().includes(q) ||
-          item.category.toLowerCase().includes(q)
-        );
+          (item.variant_title || '').toLowerCase().includes(q) ||
+          (item.sku || '').toLowerCase().includes(q) ||
+          item.category.toLowerCase().includes(q) ||
+          item.source_label.toLowerCase().includes(q);
+        if (!match) return false;
       }
       return true;
     });
-  }, [menu, catalogLocationId, catalogFilter, catalogSearch]);
+  }, [
+    listinoItems,
+    listinoSearch,
+    listinoSourceFilter,
+    listinoCategoryFilter,
+    listinoStatusFilter,
+  ]);
 
   const filteredReportOrders = useMemo(() => {
     if (!report?.orders) return [];
@@ -793,7 +1035,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const startEditUser = (u: AdminUserRow) => {
     setEditingUserId(u.id);
     setUserNameInput(u.name);
-    setUserPinInput(u.pin);
+    setUserPinInput('');
     setUserRoleInput(u.role);
     setUserLocInput(u.location_id ?? 'cesate');
     setUserActiveInput(u.is_active === 1);
@@ -806,13 +1048,22 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     setUserError(null);
     setUserFeedback(null);
     try {
-      const needsLoc = userRoleInput === 'manager' || userRoleInput === 'staff';
-      const users = await api.admin.saveUser(pin, {
+      const effectiveRole: AdminRole = actor?.role === 'super_admin' ? userRoleInput : 'staff';
+      const effectiveLocation: LocationId | null =
+        effectiveRole === 'warehouse'
+          ? 'garbagnate'
+          : effectiveRole === 'manager' || effectiveRole === 'staff'
+          ? actor?.role === 'super_admin'
+            ? userLocInput
+            : actor?.location_id || 'cesate'
+          : null;
+      const trimmedPin = userPinInput.trim();
+      const users = await api.admin.saveUser({
         id: editingUserId || undefined,
         name: userNameInput,
-        pin: userPinInput,
-        role: userRoleInput,
-        location_id: needsLoc ? userLocInput : null,
+        ...(trimmedPin ? { pin: trimmedPin } : {}),
+        role: effectiveRole,
+        location_id: effectiveLocation,
         is_active: userActiveInput,
       });
       setAdminUsers(users.users);
@@ -827,7 +1078,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     setUserError(null);
     setUserFeedback(null);
     try {
-      const res = await api.admin.deleteUser(pin, u.id);
+      const res = await api.admin.deleteUser(u.id);
       setAdminUsers(res.users);
       setUserFeedback(`Utenza "${u.name}" eliminata.`);
     } catch (err) {
@@ -1142,6 +1393,227 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   }
 
   // =========================================================================
+  // ROLE 5: WAREHOUSE VIEW (BOTTEGA HUB GARBAGNATE + FORNO SORTING SLIPS ZERO PRICES)
+  // =========================================================================
+  if (actor.role === 'warehouse') {
+    return (
+      <div className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8 py-8 space-y-6">
+        <div className="flex flex-col md:flex-row md:items-end justify-between gap-4 border-b border-[#E4E5E7] pb-5">
+          <div>
+            <p className="text-xs font-medium text-[#525866]">
+              {actor.name} · {ROLE_LABELS[actor.role]} · Hub Garbagnate
+            </p>
+            <h1 className="mt-1 font-display text-3xl font-semibold text-[#141619]">
+              Logistica Magazzino Hub &amp; Smistamento
+            </h1>
+          </div>
+          <button
+            type="button"
+            onClick={handleLogout}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-[#E4E5E7] bg-white px-3.5 py-2 text-xs font-medium text-[#141619] hover:bg-[#F7F7F5] self-start md:self-auto"
+          >
+            <LogOut className="h-3.5 w-3.5" />
+            Esci
+          </button>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1 rounded-lg bg-[#EBECE8] p-1 w-fit">
+          <button
+            type="button"
+            onClick={() => setWarehouseChannel('bottega')}
+            className={`rounded-md px-3.5 py-2 text-xs font-medium whitespace-nowrap transition-colors ${
+              warehouseChannel === 'bottega'
+                ? 'bg-white text-[#141619] shadow-sm'
+                : 'text-[#525866] hover:text-[#141619]'
+            }`}
+          >
+            Bottega Tipica · Hub &amp; Domicilio
+          </button>
+          <button
+            type="button"
+            onClick={() => setWarehouseChannel('forno')}
+            className={`rounded-md px-3.5 py-2 text-xs font-medium whitespace-nowrap transition-colors ${
+              warehouseChannel === 'forno'
+                ? 'bg-white text-[#141619] shadow-sm'
+                : 'text-[#525866] hover:text-[#141619]'
+            }`}
+          >
+            Menu Forno · Smistamento Mattutino
+          </button>
+        </div>
+
+        {warehouseChannel === 'bottega' ? (
+          <BottegaAdminSection actor={actor} locations={locations} onDataChanged={onDataChanged} />
+        ) : (
+          <div className="space-y-6">
+            <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-[#E4E5E7] bg-white p-5">
+              <div className="flex flex-wrap items-center gap-3">
+                <label className="text-xs font-semibold text-[#525866]">Data smistamento / ritiro:</label>
+                <input
+                  type="date"
+                  value={reportDate}
+                  onChange={(e) => setReportDate(e.target.value)}
+                  className="rounded-lg border border-[#E4E5E7] px-3 py-2 font-mono text-sm text-[#141619]"
+                />
+                <button
+                  type="button"
+                  onClick={() => loadReport(reportDate, 'all')}
+                  className="rounded-lg border border-[#E4E5E7] px-3 py-2 text-xs font-medium text-[#141619] hover:bg-[#F7F7F5]"
+                >
+                  Aggiorna
+                </button>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleExportCsv}
+                  disabled={!report || report.aggregated_items.length === 0}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-[#E4E5E7] px-3 py-2 text-xs font-medium text-[#141619] hover:bg-[#F7F7F5] disabled:opacity-40"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  Esporta CSV Quantità
+                </button>
+                <button
+                  type="button"
+                  onClick={() => window.print()}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#141619] px-3.5 py-2 text-xs font-medium text-white hover:bg-[#272A30]"
+                >
+                  <Printer className="h-3.5 w-3.5" />
+                  Stampa Distinta
+                </button>
+              </div>
+            </div>
+
+            {renderConsolidationBanner()}
+
+            {loadingReport ? (
+              <div className="rounded-xl border border-[#E4E5E7] bg-white p-12 text-center text-sm text-[#525866]">
+                Caricamento schede di smistamento Forno...
+              </div>
+            ) : report ? (
+              <>
+                <div className="grid grid-cols-2 lg:grid-cols-5 gap-4">
+                  <div className="rounded-xl border border-[#E4E5E7] bg-white p-4">
+                    <span className="text-xs text-[#525866]">Ordini totali</span>
+                    <p className="mt-1 font-mono text-2xl font-semibold text-[#141619] tabular-nums">
+                      {report.total_orders}
+                    </p>
+                  </div>
+                  <div className="rounded-xl border border-[#E4E5E7] bg-white p-4">
+                    <span className="text-xs text-[#525866]">Pezzi totali da smistare</span>
+                    <p className="mt-1 font-mono text-2xl font-semibold text-[#991B1B] tabular-nums">
+                      {report.total_items}
+                    </p>
+                  </div>
+                  {locations.map((loc) => (
+                    <div key={loc.id} className="rounded-xl border border-[#E4E5E7] bg-white p-4">
+                      <span className="text-xs text-[#525866]">{loc.short_name}</span>
+                      <p className="mt-1 font-mono text-xl font-semibold text-[#141619] tabular-nums">
+                        {report.items_by_location[loc.id] || 0}{' '}
+                        <span className="text-xs font-normal text-[#525866]">
+                          pz ({report.orders_by_location[loc.id] || 0} ord.)
+                        </span>
+                      </p>
+                    </div>
+                  ))}
+                </div>
+
+                <div className="rounded-xl border border-[#E4E5E7] bg-white overflow-hidden">
+                  <div className="border-b border-[#E4E5E7] px-5 py-4">
+                    <h2 className="font-display text-lg font-semibold text-[#141619]">
+                      Riepilogo Quantità Menu Forno per Sede
+                    </h2>
+                    <p className="text-xs text-[#525866]">
+                      Vista logistica in sola lettura senza prezzi o valori economici
+                    </p>
+                  </div>
+                  {report.aggregated_items.length === 0 ? (
+                    <div className="p-10 text-center text-sm text-[#525866]">
+                      Nessun prodotto prenotato per il {report.pickup_date}.
+                    </div>
+                  ) : (
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-left text-sm">
+                        <thead className="border-b border-[#E4E5E7] bg-[#F7F7F5] text-xs font-semibold text-[#525866]">
+                          <tr>
+                            <th className="px-5 py-3">Prodotto</th>
+                            <th className="px-3 py-3">Categoria</th>
+                            <th className="px-3 py-3 text-right">Cesate</th>
+                            <th className="px-3 py-3 text-right">Garbagnate</th>
+                            <th className="px-3 py-3 text-right">Arese</th>
+                            <th className="px-5 py-3 text-right">Totale</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-[#E4E5E7]">
+                          {report.aggregated_items.map((row) => (
+                            <tr key={row.menu_item_id} className="hover:bg-[#F7F7F5]/60">
+                              <td className="px-5 py-3 font-medium text-[#141619]">{row.item_name}</td>
+                              <td className="px-3 py-3 text-xs text-[#525866]">{row.category}</td>
+                              <td className="px-3 py-3 text-right font-mono text-xs text-[#525866] tabular-nums">
+                                {row.by_location?.cesate || 0}
+                              </td>
+                              <td className="px-3 py-3 text-right font-mono text-xs text-[#525866] tabular-nums">
+                                {row.by_location?.garbagnate || 0}
+                              </td>
+                              <td className="px-3 py-3 text-right font-mono text-xs text-[#525866] tabular-nums">
+                                {row.by_location?.arese || 0}
+                              </td>
+                              <td className="px-5 py-3 text-right font-mono font-semibold text-[#991B1B] tabular-nums">
+                                {row.total_quantity}×
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+
+                <div className="space-y-3">
+                  <h2 className="font-display text-xl font-semibold text-[#141619]">
+                    Schede Smistamento per Sede
+                  </h2>
+                  <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                    {report.location_breakdowns.map((slip) => (
+                      <div key={slip.location.id} className="rounded-xl border border-[#E4E5E7] bg-white p-5 space-y-3">
+                        <div className="flex items-center justify-between border-b border-[#E4E5E7] pb-3">
+                          <div>
+                            <h3 className="font-display text-base font-semibold text-[#141619]">
+                              {slip.location.name}
+                            </h3>
+                            <p className="text-xs text-[#525866]">{slip.location.address}</p>
+                          </div>
+                          <span className="font-mono text-xs font-semibold text-[#991B1B] tabular-nums">
+                            {slip.total_items} pz
+                          </span>
+                        </div>
+                        {slip.items.length === 0 ? (
+                          <p className="text-xs text-[#525866]">Nessun articolo per questa sede.</p>
+                        ) : (
+                          <ul className="space-y-1.5 text-xs">
+                            {slip.items.map((it) => (
+                              <li key={it.menu_item_id} className="flex items-center justify-between gap-2">
+                                <span className="text-[#141619] truncate">{it.item_name}</span>
+                                <span className="font-mono font-semibold text-[#141619] tabular-nums shrink-0">
+                                  {it.total_quantity}×
+                                </span>
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              </>
+            ) : null}
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  // =========================================================================
   // ROLE 3: STAFF VIEW (ONLY RECEPTION + COUNTER PICKUP FOR ASSIGNED LOCATION)
   // =========================================================================
   if (actor.role === 'staff') {
@@ -1166,43 +1638,72 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
           </button>
         </div>
 
-        <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-[#E4E5E7] bg-white p-5">
-          <div className="flex flex-wrap items-center gap-3">
-            <label className="text-xs font-semibold text-[#525866]">Data ritiro:</label>
-            <input
-              type="date"
-              value={reportDate}
-              onChange={(e) => setReportDate(e.target.value)}
-              className="rounded-lg border border-[#E4E5E7] px-3 py-2 font-mono text-sm text-[#141619]"
-            />
-            <div className="relative">
-              <Search className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-[#9CA3AF]" />
-              <input
-                type="text"
-                value={orderSearch}
-                onChange={(e) => setOrderSearch(e.target.value)}
-                placeholder="Cerca codice o cliente..."
-                className="rounded-lg border border-[#E4E5E7] pl-8 pr-3 py-2 text-xs text-[#141619]"
-              />
-            </div>
-          </div>
-
+        <div className="flex flex-wrap items-center gap-1 rounded-lg bg-[#EBECE8] p-1 w-fit">
           <button
             type="button"
-            onClick={() => handleBatchStatus('ready_for_pickup')}
-            disabled={!report || report.total_orders === 0}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-[#15803D] px-4 py-2.5 text-xs font-medium text-white hover:bg-[#166534] disabled:opacity-40 whitespace-nowrap"
+            onClick={() => setStaffChannel('forno')}
+            className={`rounded-md px-3.5 py-2 text-xs font-medium whitespace-nowrap transition-colors ${
+              staffChannel === 'forno'
+                ? 'bg-white text-[#141619] shadow-sm'
+                : 'text-[#525866] hover:text-[#141619]'
+            }`}
           >
-            <Truck className="h-3.5 w-3.5" />
-            Merce Arrivata: Tutti Pronti al Ritiro
+            Menu Forno · Ritiri Sede
+          </button>
+          <button
+            type="button"
+            onClick={() => setStaffChannel('bottega')}
+            className={`rounded-md px-3.5 py-2 text-xs font-medium whitespace-nowrap transition-colors ${
+              staffChannel === 'bottega'
+                ? 'bg-white text-[#141619] shadow-sm'
+                : 'text-[#525866] hover:text-[#141619]'
+            }`}
+          >
+            Bottega Tipica · Consegne &amp; Arrivi
           </button>
         </div>
 
-        {batchFeedback && (
-          <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-3 text-xs text-emerald-900">
-            {batchFeedback}
-          </div>
-        )}
+        {staffChannel === 'bottega' ? (
+          <BottegaAdminSection actor={actor} locations={locations} onDataChanged={onDataChanged} />
+        ) : (
+          <>
+            <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-[#E4E5E7] bg-white p-5">
+              <div className="flex flex-wrap items-center gap-3">
+                <label className="text-xs font-semibold text-[#525866]">Data ritiro:</label>
+                <input
+                  type="date"
+                  value={reportDate}
+                  onChange={(e) => setReportDate(e.target.value)}
+                  className="rounded-lg border border-[#E4E5E7] px-3 py-2 font-mono text-sm text-[#141619]"
+                />
+                <div className="relative">
+                  <Search className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-[#9CA3AF]" />
+                  <input
+                    type="text"
+                    value={orderSearch}
+                    onChange={(e) => setOrderSearch(e.target.value)}
+                    placeholder="Cerca codice o cliente..."
+                    className="rounded-lg border border-[#E4E5E7] pl-8 pr-3 py-2 text-xs text-[#141619]"
+                  />
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => handleBatchStatus('ready_for_pickup')}
+                disabled={!report || report.total_orders === 0}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[#15803D] px-4 py-2.5 text-xs font-medium text-white hover:bg-[#166534] disabled:opacity-40 whitespace-nowrap"
+              >
+                <Truck className="h-3.5 w-3.5" />
+                Merce Arrivata: Tutti Pronti al Ritiro
+              </button>
+            </div>
+
+            {batchFeedback && (
+              <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-3 text-xs text-emerald-900">
+                {batchFeedback}
+              </div>
+            )}
 
         {loadingReport ? (
           <div className="rounded-xl border border-[#E4E5E7] bg-white p-12 text-center text-sm text-[#525866]">
@@ -1295,11 +1796,13 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                           onChange={(e) => handleBatchStatus(e.target.value as OrderStatus, ord.id)}
                           className="rounded-lg border border-[#E4E5E7] bg-white px-2.5 py-1.5 text-xs font-medium text-[#141619]"
                         >
-                          <option value="pending">In attesa</option>
-                          <option value="sent_to_lab">Inviato al lab</option>
+                          {ord.status !== 'ready_for_pickup' && ord.status !== 'picked_up' && (
+                            <option value={ord.status} disabled>
+                              {STATUS_LABEL_IT[ord.status]}
+                            </option>
+                          )}
                           <option value="ready_for_pickup">Pronto al Point</option>
                           <option value="picked_up">Ritirato</option>
-                          <option value="cancelled">Annullato</option>
                         </select>
                       </div>
                     </div>
@@ -1309,6 +1812,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
             </div>
           </>
         ) : null}
+          </>
+        )}
       </div>
     );
   }
@@ -1317,9 +1822,12 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   // ROLE 1 & 2: SUPER ADMIN & MANAGER VIEW (ALL 5 TABS)
   // =========================================================================
   const isSuperAdmin = actor.role === 'super_admin';
-  const qrVisibleLocations = isSuperAdmin
-    ? locations
-    : locations.filter((l) => l.id === actor.location_id);
+  const isManager = actor.role === 'manager';
+  const qrVisibleLocations = locations;
+  const canMutateReportScope =
+    isSuperAdmin || (reportLocation !== 'all' && reportLocation === actor.location_id);
+  const canMutateOrder = (loc: LocationId) => isSuperAdmin || loc === actor.location_id;
+  const canEditCalendar = isSuperAdmin || calLocationId === actor.location_id;
 
   return (
     <div className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8 py-8 space-y-8">
@@ -1346,16 +1854,20 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
             </button>
           </div>
           <h1 className="font-display text-3xl font-semibold text-[#141619]">
-            {isSuperAdmin ? 'Gestione Multi-Sede Pizz’Orto' : `Gestione ${actorLocObj?.name || 'Sede'}`}
+            {isSuperAdmin
+              ? 'Gestione Multi-Sede Pizz’Orto'
+              : `Supervisione & Gestione ${actorLocObj?.name || 'Sede'}`}
           </h1>
         </div>
 
         <div className="flex flex-wrap items-center gap-1 rounded-lg bg-[#EBECE8] p-1">
           {[
             { id: 'report' as const, label: 'Report & Ordini', icon: ClipboardList },
+            { id: 'bottega' as const, label: 'Bottega Tipica', icon: ShoppingBag },
             { id: 'calendar' as const, label: 'Calendario & Orari', icon: CalendarIcon },
             { id: 'catalog' as const, label: 'Catalogo & Sync', icon: RefreshCw },
-            { id: 'qr_customers' as const, label: 'QR Code & Clienti', icon: QrCode },
+            { id: 'listino' as const, label: 'Listino', icon: Tag },
+            { id: 'qr_customers' as const, label: 'Clienti', icon: Users },
             { id: 'users' as const, label: 'Utenze & Sedi', icon: Shield },
           ].map((tab) => {
             const Icon = tab.icon;
@@ -1382,7 +1894,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         <div className="space-y-6">
           <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-[#E4E5E7] bg-white p-5">
             <div className="flex flex-wrap items-center gap-3">
-              {isSuperAdmin && (
+              {(isSuperAdmin || isManager) && (
                 <div className="flex items-center gap-1 rounded-lg bg-[#F3F4F6] p-1">
                   <button
                     type="button"
@@ -1421,7 +1933,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               />
               <button
                 type="button"
-                onClick={() => loadReport(reportDate, actor.location_id ?? reportLocation)}
+                onClick={() => loadReport(reportDate, reportLocation)}
                 className="rounded-lg border border-[#E4E5E7] px-3 py-2 text-xs font-medium text-[#141619] hover:bg-[#F7F7F5]"
               >
                 Aggiorna
@@ -1432,7 +1944,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               <button
                 type="button"
                 onClick={() => handleBatchStatus('sent_to_lab')}
-                disabled={!report || report.total_orders === 0}
+                disabled={!canMutateReportScope || !report || report.total_orders === 0}
                 className="inline-flex items-center gap-1.5 rounded-lg border border-[#E4E5E7] bg-white px-3.5 py-2 text-xs font-medium text-[#141619] hover:bg-[#F7F7F5] disabled:opacity-40 whitespace-nowrap"
               >
                 <Send className="h-3.5 w-3.5" />
@@ -1441,7 +1953,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               <button
                 type="button"
                 onClick={() => handleBatchStatus('ready_for_pickup')}
-                disabled={!report || report.total_orders === 0}
+                disabled={!canMutateReportScope || !report || report.total_orders === 0}
                 className="inline-flex items-center gap-1.5 rounded-lg bg-[#15803D] px-3.5 py-2 text-xs font-medium text-white hover:bg-[#166534] disabled:opacity-40 whitespace-nowrap"
               >
                 <Truck className="h-3.5 w-3.5" />
@@ -1449,6 +1961,13 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               </button>
             </div>
           </div>
+
+          {isManager && !canMutateReportScope && (
+            <div className="rounded-lg border border-[#E4E5E7] bg-[#F7F7F5] px-4 py-2.5 text-xs text-[#525866]">
+              Modalità supervisione in sola lettura: puoi consultare i report e gli ordini di tutte le sedi, ma le modifiche stato sono attive solo per{' '}
+              <strong className="text-[#141619]">{actorLocObj?.short_name || actor.location_id}</strong>.
+            </div>
+          )}
 
           {renderConsolidationBanner()}
 
@@ -1721,7 +2240,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                           <span className="font-mono text-sm font-semibold tabular-nums">
                             {formatEuro(ord.total_amount)}
                           </span>
-                          {ord.status !== 'picked_up' && ord.status !== 'cancelled' && (
+                          {canMutateOrder(ord.location_id) && ord.status !== 'picked_up' && ord.status !== 'cancelled' && (
                             <button
                               type="button"
                               onClick={() => handleBatchStatus('picked_up', ord.id)}
@@ -1732,8 +2251,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                           )}
                           <select
                             value={ord.status}
+                            disabled={!canMutateOrder(ord.location_id)}
                             onChange={(e) => handleBatchStatus(e.target.value as OrderStatus, ord.id)}
-                            className="rounded-lg border border-[#E4E5E7] bg-white px-2.5 py-1.5 text-xs font-medium text-[#141619]"
+                            className="rounded-lg border border-[#E4E5E7] bg-white px-2.5 py-1.5 text-xs font-medium text-[#141619] disabled:bg-[#F7F7F5] disabled:opacity-60"
                           >
                             {(Object.keys(STATUS_LABEL_IT) as OrderStatus[]).map((st) => (
                               <option key={st} value={st}>
@@ -1787,13 +2307,15 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                           <span className="font-mono text-sm font-semibold text-[#141619] tabular-nums">
                             {formatEuro(ord.total_amount)}
                           </span>
-                          <button
-                            type="button"
-                            onClick={() => handleBatchStatus('cancelled', ord.id)}
-                            className="rounded-lg border border-amber-300 bg-white px-2.5 py-1.5 text-xs font-medium text-[#991B1B] hover:bg-red-50"
-                          >
-                            Annulla non pagato
-                          </button>
+                          {canMutateOrder(ord.location_id) && (
+                            <button
+                              type="button"
+                              onClick={() => handleBatchStatus('cancelled', ord.id)}
+                              className="rounded-lg border border-amber-300 bg-white px-2.5 py-1.5 text-xs font-medium text-[#991B1B] hover:bg-red-50"
+                            >
+                              Annulla non pagato
+                            </button>
+                          )}
                         </div>
                       </div>
                     ))}
@@ -1801,7 +2323,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                 </div>
               )}
 
-              {/* Admin 19:00 Lab Email & Provider Capabilities Panel */}
+              {/* Admin 19:00 Lab Email & Provider Capabilities Panel (Super Admin only) */}
+              {isSuperAdmin && (
               <div className="rounded-xl border border-[#E4E5E7] bg-white p-6 space-y-6">
                 <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 border-b border-[#E4E5E7] pb-4">
                   <div className="space-y-1">
@@ -2000,6 +2523,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   </>
                 )}
               </div>
+              )}
             </>
           ) : null}
         </div>
@@ -2008,11 +2532,11 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       {/* TAB 2: WEEKLY HOURS & CALENDAR OVERRIDES PER LOCATION */}
       {activeTab === 'calendar' && (
         <div className="space-y-6">
-          {isSuperAdmin && (
+          {(isSuperAdmin || isManager) && (
             <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#E4E5E7] bg-white px-5 py-3.5">
               <span className="text-xs font-semibold text-[#525866] flex items-center gap-1.5">
                 <MapPin className="h-3.5 w-3.5 text-[#991B1B]" />
-                Sede da configurare:
+                {isSuperAdmin ? 'Sede da configurare:' : 'Sede da consultare / configurare:'}
               </span>
               <div className="flex items-center gap-1 rounded-lg bg-[#F3F4F6] p-1">
                 {locations.map((loc) => (
@@ -2036,6 +2560,13 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
             </div>
           )}
 
+          {!canEditCalendar && (
+            <div className="rounded-lg border border-[#E4E5E7] bg-[#F7F7F5] px-4 py-2.5 text-xs text-[#525866]">
+              Visualizzazione in sola lettura (Supervisione Manager): puoi consultare orari ed eccezioni di tutte le sedi, ma modificare solo{' '}
+              <strong className="text-[#141619]">{actorLocObj?.short_name || actor.location_id}</strong>.
+            </div>
+          )}
+
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-8">
             <div className="lg:col-span-6 rounded-xl border border-[#E4E5E7] bg-white p-6 space-y-5">
               <div className="flex items-center justify-between gap-3">
@@ -2047,14 +2578,16 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                     I giorni chiusi non saranno selezionabili dai clienti al checkout di questa sede.
                   </p>
                 </div>
-                <button
-                  type="button"
-                  onClick={handleSaveHours}
-                  disabled={savingHours}
-                  className="rounded-lg bg-[#991B1B] px-4 py-2 text-xs font-medium text-white hover:bg-[#7F1D1D] disabled:opacity-50 whitespace-nowrap"
-                >
-                  {savingHours ? 'Salvataggio...' : 'Salva Orari'}
-                </button>
+                {canEditCalendar && (
+                  <button
+                    type="button"
+                    onClick={handleSaveHours}
+                    disabled={savingHours}
+                    className="rounded-lg bg-[#991B1B] px-4 py-2 text-xs font-medium text-white hover:bg-[#7F1D1D] disabled:opacity-50 whitespace-nowrap"
+                  >
+                    {savingHours ? 'Salvataggio...' : 'Salva Orari'}
+                  </button>
+                )}
               </div>
 
               {hoursSavedMsg && (
@@ -2068,6 +2601,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   const row = editableHours.find((h) => h.day_of_week === dow);
                   if (!row) return null;
                   const updateRow = (patch: Partial<StoreHoursRow>) => {
+                    if (!canEditCalendar) return;
                     setEditableHours((prev) =>
                       prev.map((item) => (item.day_of_week === dow ? { ...item, ...patch } : item))
                     );
@@ -2086,6 +2620,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                         <label className="inline-flex items-center gap-2 text-xs cursor-pointer">
                           <input
                             type="checkbox"
+                            disabled={!canEditCalendar}
                             checked={row.is_open === 1}
                             onChange={(e) => updateRow({ is_open: e.target.checked ? 1 : 0 })}
                             className="h-4 w-4 rounded border-[#D1D5DB] text-[#991B1B]"
@@ -2102,40 +2637,44 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                             <span className="block text-[#525866] mb-1">Mattina da</span>
                             <input
                               type="text"
+                              disabled={!canEditCalendar}
                               value={row.open_morning}
                               onChange={(e) => updateRow({ open_morning: e.target.value })}
                               placeholder="09:00"
-                              className="w-full rounded border border-[#E4E5E7] px-2 py-1.5 font-mono"
+                              className="w-full rounded border border-[#E4E5E7] px-2 py-1.5 font-mono disabled:bg-[#F7F7F5]"
                             />
                           </div>
                           <div>
                             <span className="block text-[#525866] mb-1">Mattina a</span>
                             <input
                               type="text"
+                              disabled={!canEditCalendar}
                               value={row.close_morning}
                               onChange={(e) => updateRow({ close_morning: e.target.value })}
                               placeholder="13:30"
-                              className="w-full rounded border border-[#E4E5E7] px-2 py-1.5 font-mono"
+                              className="w-full rounded border border-[#E4E5E7] px-2 py-1.5 font-mono disabled:bg-[#F7F7F5]"
                             />
                           </div>
                           <div>
                             <span className="block text-[#525866] mb-1">Pomeriggio da</span>
                             <input
                               type="text"
+                              disabled={!canEditCalendar}
                               value={row.open_afternoon}
                               onChange={(e) => updateRow({ open_afternoon: e.target.value })}
                               placeholder="16:30"
-                              className="w-full rounded border border-[#E4E5E7] px-2 py-1.5 font-mono"
+                              className="w-full rounded border border-[#E4E5E7] px-2 py-1.5 font-mono disabled:bg-[#F7F7F5]"
                             />
                           </div>
                           <div>
                             <span className="block text-[#525866] mb-1">Pomeriggio a</span>
                             <input
                               type="text"
+                              disabled={!canEditCalendar}
                               value={row.close_afternoon}
                               onChange={(e) => updateRow({ close_afternoon: e.target.value })}
                               placeholder="20:00"
-                              className="w-full rounded border border-[#E4E5E7] px-2 py-1.5 font-mono"
+                              className="w-full rounded border border-[#E4E5E7] px-2 py-1.5 font-mono disabled:bg-[#F7F7F5]"
                             />
                           </div>
                           <div className="col-span-2 sm:col-span-4">
@@ -2144,6 +2683,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                             </span>
                             <input
                               type="text"
+                              disabled={!canEditCalendar}
                               value={slotsText}
                               onChange={(e) =>
                                 updateRow({
@@ -2156,7 +2696,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                                 })
                               }
                               placeholder="10:00 - 13:00, 17:00 - 19:30"
-                              className="w-full rounded border border-[#E4E5E7] px-2.5 py-1.5 font-mono text-xs"
+                              className="w-full rounded border border-[#E4E5E7] px-2.5 py-1.5 font-mono text-xs disabled:bg-[#F7F7F5]"
                             />
                           </div>
                         </div>
@@ -2254,9 +2794,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               <form onSubmit={handleSaveOverride} className="rounded-xl border border-[#E4E5E7] bg-[#F7F7F5] p-4 space-y-3">
                 <div className="flex items-center justify-between">
                   <span className="text-xs font-semibold text-[#141619] tabular-nums">
-                    Configura data: {selectedCalDate}
+                    {canEditCalendar ? 'Configura data:' : 'Dettaglio data:'} {selectedCalDate}
                   </span>
-                  {overrideMap.has(selectedCalDate) && (
+                  {canEditCalendar && overrideMap.has(selectedCalDate) && (
                     <button
                       type="button"
                       onClick={() => handleDeleteOverride(selectedCalDate)}
@@ -2270,8 +2810,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                 <div className="grid grid-cols-2 gap-2">
                   <button
                     type="button"
+                    disabled={!canEditCalendar}
                     onClick={() => setOverrideIsOpen(false)}
-                    className={`rounded-lg border px-3 py-2 text-xs font-medium ${
+                    className={`rounded-lg border px-3 py-2 text-xs font-medium disabled:opacity-60 ${
                       !overrideIsOpen
                         ? 'border-[#991B1B] bg-red-50 text-[#991B1B]'
                         : 'border-[#E4E5E7] bg-white text-[#525866]'
@@ -2281,8 +2822,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   </button>
                   <button
                     type="button"
+                    disabled={!canEditCalendar}
                     onClick={() => setOverrideIsOpen(true)}
-                    className={`rounded-lg border px-3 py-2 text-xs font-medium ${
+                    className={`rounded-lg border px-3 py-2 text-xs font-medium disabled:opacity-60 ${
                       overrideIsOpen
                         ? 'border-emerald-700 bg-emerald-50 text-emerald-800'
                         : 'border-[#E4E5E7] bg-white text-[#525866]'
@@ -2297,9 +2839,10 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                     <label className="mb-1 block text-xs text-[#525866]">Fasce ritiro (separate da virgola)</label>
                     <input
                       type="text"
+                      disabled={!canEditCalendar}
                       value={overrideSlots}
                       onChange={(e) => setOverrideSlots(e.target.value)}
-                      className="w-full rounded-lg border border-[#E4E5E7] bg-white px-3 py-2 font-mono text-xs"
+                      className="w-full rounded-lg border border-[#E4E5E7] bg-white px-3 py-2 font-mono text-xs disabled:bg-[#F7F7F5]"
                     />
                   </div>
                 )}
@@ -2308,379 +2851,114 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   <label className="mb-1 block text-xs text-[#525866]">Nota (es. Ferragosto, Apertura festiva)</label>
                   <input
                     type="text"
+                    disabled={!canEditCalendar}
                     value={overrideNote}
                     onChange={(e) => setOverrideNote(e.target.value)}
                     placeholder="Facoltativo"
-                    className="w-full rounded-lg border border-[#E4E5E7] bg-white px-3 py-2 text-xs"
+                    className="w-full rounded-lg border border-[#E4E5E7] bg-white px-3 py-2 text-xs disabled:bg-[#F7F7F5]"
                   />
                 </div>
 
-                <button
-                  type="submit"
-                  className="w-full rounded-lg bg-[#141619] px-4 py-2 text-xs font-medium text-white hover:bg-[#272A30]"
-                >
-                  Salva eccezione per {selectedCalDate}
-                </button>
-              </form>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* TAB 3: CATALOG, PER-LOCATION PRICING/TOGGLES & PIZZORTO SYNC */}
-      {activeTab === 'catalog' && (
-        <div className="space-y-6">
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-            {/* Sources & Manual Sync (Super Admin edits global sources; Manager views last sync) */}
-            <div className="rounded-xl border border-[#E4E5E7] bg-white p-6 space-y-5">
-              <div className="flex items-start justify-between gap-4">
-                <div>
-                  <h2 className="font-display text-xl font-semibold text-[#141619]">
-                    Catalogo Master &amp; Sync pizzorto.it
-                  </h2>
-                  <p className="mt-1 text-xs text-[#525866]">
-                    Catalogo unico deduplicato da pizzorto.it/cesate, arese e predisposizione garbagnate. I prodotti esclusivi di sede sono protetti dal sync.
-                  </p>
-                </div>
-                {isSuperAdmin && (
+                {canEditCalendar && (
                   <button
-                    type="button"
-                    onClick={handleRunManualSync}
-                    disabled={syncRunning}
-                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#991B1B] px-4 py-2 text-xs font-medium text-white hover:bg-[#7F1D1D] disabled:opacity-50 whitespace-nowrap shrink-0"
+                    type="submit"
+                    className="w-full rounded-lg bg-[#141619] px-4 py-2 text-xs font-medium text-white hover:bg-[#272A30]"
                   >
-                    <RefreshCw className={`h-3.5 w-3.5 ${syncRunning ? 'animate-spin' : ''}`} />
-                    {syncRunning ? 'Sync...' : 'Sincronizza Ora'}
+                    Salva eccezione per {selectedCalDate}
                   </button>
                 )}
-              </div>
-
-              {syncFeedback && (
-                <p className="rounded-lg border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-xs text-emerald-900">
-                  {syncFeedback}
-                </p>
-              )}
-
-              <div className="space-y-2.5">
-                <label className="flex items-center justify-between rounded-lg border border-[#E4E5E7] p-3 cursor-pointer">
-                  <div>
-                    <span className="block text-sm font-medium text-[#141619]">pizzorto.it/cesate/menu</span>
-                    <span className="text-xs text-[#525866]">Gastronomia, Tegamino, Panzerotti, Panuozzi, Fritti, Pane</span>
-                  </div>
-                  <input
-                    type="checkbox"
-                    checked={settings?.sync_source_cesate ?? true}
-                    onChange={(e) => handleToggleSource('cesate', e.target.checked)}
-                    disabled={syncRunning || !isSuperAdmin}
-                    className="h-4 w-4 rounded border-[#D1D5DB] text-[#991B1B]"
-                  />
-                </label>
-
-                <label className="flex items-center justify-between rounded-lg border border-[#E4E5E7] p-3 cursor-pointer">
-                  <div>
-                    <span className="block text-sm font-medium text-[#141619]">pizzorto.it/arese/menu</span>
-                    <span className="text-xs text-[#525866]">Pizze classiche, Pizze fritte, Special Guest (deduplicato su master)</span>
-                  </div>
-                  <input
-                    type="checkbox"
-                    checked={settings?.sync_source_arese ?? true}
-                    onChange={(e) => handleToggleSource('arese', e.target.checked)}
-                    disabled={syncRunning || !isSuperAdmin}
-                    className="h-4 w-4 rounded border-[#D1D5DB] text-[#991B1B]"
-                  />
-                </label>
-
-                <label className="flex items-center justify-between rounded-lg border border-[#E4E5E7] p-3 cursor-pointer">
-                  <div>
-                    <span className="block text-sm font-medium text-[#141619]">pizzorto.it/garbagnate/menu</span>
-                    <span className="text-xs text-[#525866]">Predisposizione automatica (nessun errore finché pagina non pubblicata)</span>
-                  </div>
-                  <input
-                    type="checkbox"
-                    checked={settings?.sync_source_garbagnate ?? false}
-                    onChange={(e) => handleToggleSource('garbagnate', e.target.checked)}
-                    disabled={syncRunning || !isSuperAdmin}
-                    className="h-4 w-4 rounded border-[#D1D5DB] text-[#991B1B]"
-                  />
-                </label>
-              </div>
-
-              <div className="space-y-2 pt-1">
-                <h3 className="text-xs font-semibold text-[#525866]">Ultime sincronizzazioni</h3>
-                <div className="max-h-40 overflow-y-auto divide-y divide-[#E4E5E7] rounded-lg border border-[#E4E5E7]">
-                  {syncLogs.length === 0 ? (
-                    <p className="p-3 text-xs text-[#525866]">Nessun log disponibile.</p>
-                  ) : (
-                    syncLogs.map((log) => (
-                      <div key={log.id} className="px-3.5 py-2 text-xs flex items-center justify-between gap-3">
-                        <div>
-                          <span className="font-mono text-[#141619] tabular-nums">
-                            {new Date(log.ran_at).toLocaleString('it-IT')}
-                          </span>
-                          <span className="text-[#525866]"> · {log.trigger_type}</span>
-                        </div>
-                        <div className="font-mono text-[#525866] tabular-nums">
-                          +{log.added_count} / -{log.deactivated_count} / ={log.unchanged_count}
-                        </div>
-                      </div>
-                    ))
-                  )}
-                </div>
-              </div>
-            </div>
-
-            {/* Add Exclusive Local Product */}
-            <div className="rounded-xl border border-[#E4E5E7] bg-white p-6 space-y-4">
-              <div>
-                <h2 className="font-display text-xl font-semibold text-[#141619]">
-                  Aggiungi Prodotto Esclusivo di Sede
-                </h2>
-                <p className="mt-1 text-xs text-[#525866]">
-                  Disponibile e visibile esclusivamente nel catalogo del Point selezionato e protetto dal sync automatico.
-                </p>
-              </div>
-
-              <form onSubmit={handleAddLocalProduct} className="space-y-3">
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <div>
-                    <label className="mb-1 block text-xs font-medium text-[#141619]">Nome prodotto</label>
-                    <input
-                      type="text"
-                      required
-                      value={newProdName}
-                      onChange={(e) => setNewProdName(e.target.value)}
-                      placeholder="Es. Pane alle Olive Taggiasche"
-                      className="w-full rounded-lg border border-[#E4E5E7] px-3 py-2 text-sm"
-                    />
-                  </div>
-                  <div>
-                    <label className="mb-1 block text-xs font-medium text-[#141619]">Sede esclusiva</label>
-                    <select
-                      value={isSuperAdmin ? newProdOwnerLoc : actor.location_id || 'cesate'}
-                      onChange={(e) => setNewProdOwnerLoc(e.target.value as LocationId)}
-                      disabled={!isSuperAdmin}
-                      className="w-full rounded-lg border border-[#E4E5E7] bg-white px-3 py-2 text-sm disabled:bg-[#F7F7F5]"
-                    >
-                      {locations.map((l) => (
-                        <option key={l.id} value={l.id}>
-                          {l.name}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                </div>
-                <div className="grid grid-cols-2 gap-3">
-                  <div>
-                    <label className="mb-1 block text-xs font-medium text-[#141619]">Categoria</label>
-                    <input
-                      type="text"
-                      required
-                      value={newProdCategory}
-                      onChange={(e) => setNewProdCategory(e.target.value)}
-                      className="w-full rounded-lg border border-[#E4E5E7] px-3 py-2 text-sm"
-                    />
-                  </div>
-                  <div>
-                    <label className="mb-1 block text-xs font-medium text-[#141619]">Prezzo (€)</label>
-                    <input
-                      type="text"
-                      required
-                      value={newProdPrice}
-                      onChange={(e) => setNewProdPrice(e.target.value)}
-                      className="w-full rounded-lg border border-[#E4E5E7] px-3 py-2 font-mono text-sm"
-                    />
-                  </div>
-                </div>
-                <div>
-                  <label className="mb-1 block text-xs font-medium text-[#141619]">Descrizione</label>
-                  <textarea
-                    rows={2}
-                    value={newProdDesc}
-                    onChange={(e) => setNewProdDesc(e.target.value)}
-                    placeholder="Ingredienti, peso o dettagli di preparazione"
-                    className="w-full rounded-lg border border-[#E4E5E7] px-3 py-2 text-sm"
-                  />
-                </div>
-                <div>
-                  <label className="mb-1 block text-xs font-medium text-[#525866]">
-                    URL foto prodotto (facoltativo)
-                  </label>
-                  <input
-                    type="url"
-                    value={newProdImageUrl}
-                    onChange={(e) => setNewProdImageUrl(e.target.value)}
-                    placeholder="https://... (se vuoto usa foto categoria)"
-                    className="w-full rounded-lg border border-[#E4E5E7] px-3 py-2 text-xs"
-                  />
-                </div>
-                <button
-                  type="submit"
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#141619] px-4 py-2.5 text-xs font-medium text-white hover:bg-[#272A30]"
-                >
-                  <Plus className="h-3.5 w-3.5" />
-                  Salva prodotto esclusivo
-                </button>
               </form>
             </div>
           </div>
 
-          {/* Per-location Listino & Override Table */}
-          <div className="rounded-xl border border-[#E4E5E7] bg-white overflow-hidden">
-            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#E4E5E7] px-5 py-4">
-              <div className="flex flex-wrap items-center gap-3">
-                {isSuperAdmin && (
-                  <div className="flex items-center gap-1 rounded-lg bg-[#EBECE8] p-1">
-                    {locations.map((loc) => (
-                      <button
-                        key={loc.id}
-                        type="button"
-                        onClick={() => setCatalogLocationId(loc.id)}
-                        className={`rounded-md px-3 py-1.5 text-xs font-medium whitespace-nowrap ${
-                          catalogLocationId === loc.id
-                            ? 'bg-white text-[#141619] shadow-sm'
-                            : 'text-[#525866]'
-                        }`}
-                      >
-                        Listino {loc.short_name}
-                      </button>
-                    ))}
-                  </div>
-                )}
-
-                <input
-                  type="text"
-                  value={catalogSearch}
-                  onChange={(e) => setCatalogSearch(e.target.value)}
-                  placeholder="Cerca nel catalogo..."
-                  className="rounded-lg border border-[#E4E5E7] px-3 py-1.5 text-xs"
-                />
-
-                <div className="flex items-center gap-1 rounded-lg bg-[#F3F4F6] p-1 text-xs">
-                  {(['all', 'active', 'inactive', 'local'] as const).map((f) => (
-                    <button
-                      key={f}
-                      type="button"
-                      onClick={() => setCatalogFilter(f)}
-                      className={`rounded px-2.5 py-1 font-medium whitespace-nowrap ${
-                        catalogFilter === f ? 'bg-white text-[#141619] shadow-sm' : 'text-[#525866]'
-                      }`}
-                    >
-                      {f === 'all' ? 'Tutti' : f === 'active' ? 'Attivi' : f === 'inactive' ? 'Disattivati' : 'Esclusivi'}
-                    </button>
-                  ))}
+          <div className="space-y-4 pt-2">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2">
+                <QrCode className="h-4 w-4 text-[#991B1B]" />
+                <div>
+                  <h2 className="font-display text-xl font-semibold text-[#141619]">
+                    QR Code Punti Vendita
+                  </h2>
+                  <p className="text-xs text-[#525866]">
+                    Personalizza i link di destinazione e scarica i QR trasparenti o la locandina di Cesate.
+                  </p>
                 </div>
               </div>
-              <span className="text-xs text-[#525866] tabular-nums">
-                {filteredCatalog.length} prodotti · {locationMap.get(catalogLocationId)?.short_name}
-              </span>
+              <button
+                type="button"
+                onClick={() => window.print()}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[#E4E5E7] bg-white px-3 py-1.5 text-xs font-medium text-[#141619] hover:bg-[#F7F7F5]"
+              >
+                <Printer className="h-3.5 w-3.5" />
+                Stampa QR
+              </button>
             </div>
 
-            {catalogFeedback && (
-              <div className="border-b border-[#E4E5E7] bg-emerald-50 px-5 py-2.5 text-xs text-emerald-900">
-                {catalogFeedback}
-              </div>
-            )}
-
-            <div className="max-h-[520px] overflow-y-auto divide-y divide-[#E4E5E7]">
-              {filteredCatalog.map((item) => {
-                const cfg = item.location_configs?.[catalogLocationId];
-                const enabledHere = cfg ? cfg.is_enabled && item.is_active === 1 : item.is_active === 1;
-                const officialPrice = item.official_price ?? item.price;
-                const hasCustomPrice = cfg?.custom_price !== null && cfg?.custom_price !== undefined;
-                const effectivePrice = cfg?.custom_price ?? officialPrice;
-                const draftKey = `${catalogLocationId}:${item.id}`;
-                const inputVal =
-                  priceDrafts[draftKey] !== undefined
-                    ? priceDrafts[draftKey]
-                    : effectivePrice.toFixed(2);
-                const isSaving = savingItemId === item.id;
-
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
+              {qrVisibleLocations.map((loc) => {
+                const qrSrc = qrDataUrls[loc.id];
                 return (
                   <div
-                    key={item.id}
-                    className="flex flex-col md:flex-row md:items-center justify-between gap-3 px-5 py-3 text-sm"
+                    key={loc.id}
+                    className="rounded-xl border border-[#E4E5E7] bg-white p-6 space-y-4 flex flex-col justify-between"
                   >
-                    <div className="flex items-center gap-3 min-w-0 flex-1">
-                      {item.image_url ? (
-                        <img
-                          src={item.image_url}
-                          alt={item.name}
-                          referrerPolicy="no-referrer"
-                          className="h-10 w-10 rounded-md object-cover border border-[#E4E5E7] shrink-0"
+                    <div className="space-y-3">
+                      <div>
+                        <p className="text-xs font-medium text-[#991B1B]">{loc.order_prefix}-XXXX · /{loc.pizzorto_slug}</p>
+                        <h3 className="font-display text-lg font-semibold text-[#141619]">{loc.name}</h3>
+                        <p className="text-xs text-[#525866]">{loc.address}</p>
+                      </div>
+
+                      <div>
+                        <label className="mb-1 block text-xs font-medium text-[#525866]">
+                          URL QR Code {loc.short_name}
+                        </label>
+                        <input
+                          type="url"
+                          value={qrUrls[loc.id]}
+                          onChange={(e) =>
+                            setQrUrls((prev) => ({ ...prev, [loc.id]: e.target.value }))
+                          }
+                          className="w-full rounded-lg border border-[#E4E5E7] px-3 py-2 font-mono text-xs text-[#141619]"
                         />
-                      ) : (
-                        <div className="h-10 w-10 rounded-md border border-[#E4E5E7] bg-[#F7F7F5] flex items-center justify-center text-[10px] text-[#9CA3AF] shrink-0">
-                          Auto
+                      </div>
+
+                      {qrSrc && (
+                        <div className="mx-auto rounded-xl border border-[#E4E5E7] p-4 bg-[repeating-conic-gradient(#f3f4f6_0%_25%,#ffffff_0%_50%)] bg-[length:16px_16px] text-center">
+                          <img
+                            src={qrSrc}
+                            alt={`QR Code trasparente ${loc.name}`}
+                            className="h-48 w-48 object-contain mx-auto"
+                          />
+                          <p className="mt-2 truncate rounded bg-white/90 px-2 py-0.5 font-mono text-[11px] text-[#525866]">
+                            {qrUrls[loc.id]}
+                          </p>
                         </div>
                       )}
-                      <div className="min-w-0 flex-1">
-                        <p
-                          className={`truncate font-medium ${
-                            enabledHere ? 'text-[#141619]' : 'text-[#9CA3AF] line-through'
-                          }`}
-                        >
-                          {item.name}
-                        </p>
-                        <p className="text-xs text-[#525866]">
-                          {item.category} ·{' '}
-                          {item.owner_location_id
-                            ? `Esclusivo ${locationMap.get(item.owner_location_id)?.short_name || item.owner_location_id}`
-                            : 'Catalogo Master Pizz’Orto'}
-                          {hasCustomPrice ? ` · Listino ufficiale: ${formatEuro(officialPrice)}` : ''}
-                        </p>
-                      </div>
                     </div>
 
-                    <div className="flex flex-wrap items-center gap-2 shrink-0">
-                      <div className="flex items-center gap-1.5">
-                        <span className="text-xs text-[#525866]">€</span>
-                        <input
-                          type="text"
-                          value={inputVal}
-                          onChange={(e) =>
-                            setPriceDrafts((prev) => ({ ...prev, [draftKey]: e.target.value }))
-                          }
-                          aria-label={`Prezzo ${item.name}`}
-                          className={`w-20 rounded-lg border px-2.5 py-1 text-right font-mono text-xs tabular-nums ${
-                            hasCustomPrice ? 'border-[#991B1B] bg-red-50/40 font-semibold' : 'border-[#E4E5E7]'
-                          }`}
-                        />
-                        {priceDrafts[draftKey] !== undefined && (
-                          <button
-                            type="button"
-                            disabled={isSaving}
-                            onClick={() => handleSaveCustomPrice(item)}
-                            className="rounded-lg bg-[#141619] px-2.5 py-1 text-xs font-medium text-white hover:bg-[#272A30] disabled:opacity-50"
-                          >
-                            Salva
-                          </button>
-                        )}
-                        {hasCustomPrice && (
-                          <button
-                            type="button"
-                            disabled={isSaving}
-                            onClick={() => handleRealignPrice(item)}
-                            title={`Riallinea a ${formatEuro(officialPrice)}`}
-                            className="inline-flex items-center gap-1 rounded-lg border border-[#E4E5E7] bg-white px-2.5 py-1 text-xs font-medium text-[#141619] hover:bg-[#F7F7F5] disabled:opacity-50 whitespace-nowrap"
-                          >
-                            <RotateCcw className="h-3 w-3 text-[#991B1B]" />
-                            Riallinea
-                          </button>
-                        )}
-                      </div>
+                    <div className="space-y-2 pt-2">
+                      {qrSrc && (
+                        <a
+                          href={qrSrc}
+                          download={`qr-pizzorto-${loc.id}-trasparente.png`}
+                          className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-[#141619] px-4 py-2.5 text-xs font-medium text-white hover:bg-[#272A30]"
+                        >
+                          <Download className="h-3.5 w-3.5" />
+                          Scarica QR Trasparente PNG
+                        </a>
+                      )}
 
-                      <button
-                        type="button"
-                        disabled={isSaving}
-                        onClick={() => handleToggleLocationProduct(item, !enabledHere)}
-                        className={`rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
-                          enabledHere
-                            ? 'border-emerald-200 bg-emerald-50 text-emerald-800 hover:bg-emerald-100'
-                            : 'border-[#E4E5E7] bg-[#F3F4F6] text-[#525866] hover:text-[#141619]'
-                        }`}
-                      >
-                        {enabledHere ? 'Ordinabile' : 'Disattivato'}
-                      </button>
+                      {loc.id === 'cesate' && qrPosterDataUrl && (
+                        <a
+                          href={qrPosterDataUrl}
+                          download="qr-cesate-point-locandina.png"
+                          className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-[#991B1B] px-4 py-2.5 text-xs font-medium text-white hover:bg-[#7F1D1D]"
+                        >
+                          <Download className="h-3.5 w-3.5" />
+                          Scarica Locandina Circolare Cesate
+                        </a>
+                      )}
                     </div>
                   </div>
                 );
@@ -2690,96 +2968,777 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         </div>
       )}
 
-      {/* TAB 4: 3 TRANSPARENT QR CODES & CUSTOMERS */}
-      {activeTab === 'qr_customers' && (
-        <div className="space-y-8">
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
-            {qrVisibleLocations.map((loc) => {
-              const qrSrc = qrDataUrls[loc.id];
-              return (
-                <div
-                  key={loc.id}
-                  className="rounded-xl border border-[#E4E5E7] bg-white p-6 space-y-4 flex flex-col justify-between"
-                >
-                  <div className="space-y-3">
-                    <div>
-                      <p className="text-xs font-medium text-[#991B1B]">{loc.order_prefix}-XXXX · /{loc.pizzorto_slug}</p>
-                      <h2 className="font-display text-lg font-semibold text-[#141619]">{loc.name}</h2>
-                      <p className="text-xs text-[#525866]">{loc.address}</p>
-                    </div>
-
-                    <div>
-                      <label className="mb-1 block text-xs font-medium text-[#525866]">
-                        URL QR Code {loc.short_name}
-                      </label>
-                      <input
-                        type="url"
-                        value={qrUrls[loc.id]}
-                        onChange={(e) =>
-                          setQrUrls((prev) => ({ ...prev, [loc.id]: e.target.value }))
-                        }
-                        className="w-full rounded-lg border border-[#E4E5E7] px-3 py-2 font-mono text-xs text-[#141619]"
-                      />
-                    </div>
-
-                    {qrSrc && (
-                      <div className="mx-auto rounded-xl border border-[#E4E5E7] p-4 bg-[repeating-conic-gradient(#f3f4f6_0%_25%,#ffffff_0%_50%)] bg-[length:16px_16px] text-center">
-                        <img
-                          src={qrSrc}
-                          alt={`QR Code trasparente ${loc.name}`}
-                          className="h-48 w-48 object-contain mx-auto"
-                        />
-                        <p className="mt-2 truncate rounded bg-white/90 px-2 py-0.5 font-mono text-[11px] text-[#525866]">
-                          {qrUrls[loc.id]}
-                        </p>
-                      </div>
-                    )}
-                  </div>
-
-                  <div className="space-y-2 pt-2">
-                    {qrSrc && (
-                      <a
-                        href={qrSrc}
-                        download={`qr-pizzorto-${loc.id}-trasparente.png`}
-                        className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-[#141619] px-4 py-2.5 text-xs font-medium text-white hover:bg-[#272A30]"
-                      >
-                        <Download className="h-3.5 w-3.5" />
-                        Scarica QR Trasparente PNG
-                      </a>
-                    )}
-
-                    {loc.id === 'cesate' && qrPosterDataUrl && (
-                      <a
-                        href={qrPosterDataUrl}
-                        download="qr-cesate-point-locandina.png"
-                        className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-[#991B1B] px-4 py-2.5 text-xs font-medium text-white hover:bg-[#7F1D1D]"
-                      >
-                        <Download className="h-3.5 w-3.5" />
-                        Scarica Locandina Circolare Cesate
-                      </a>
-                    )}
-                  </div>
+      {/* TAB 3: UNIFIED CATALOG SOURCES & SYNC (pizzorto.it + DropSync) */}
+      {activeTab === 'catalog' && (
+        <div className="space-y-6">
+          {/* Header & Unified Sync Controls */}
+          <div className="rounded-xl border border-[#E4E5E7] bg-white p-6 space-y-5">
+            <div className="flex flex-col lg:flex-row lg:items-start justify-between gap-4">
+              <div>
+                <h2 className="font-display text-xl font-semibold text-[#141619]">
+                  Catalogo Master &amp; Fonti Multi-Sede
+                </h2>
+                <p className="mt-1 text-xs text-[#525866]">
+                  Gestisci tutte le fonti di importazione (pizzorto.it e DropSync), il ricarico automatico % e i Point su cui popolare le vetrine. I prodotti esclusivi locali restano protetti dal sync.
+                </p>
+              </div>
+              {isSuperAdmin && (
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => handleRunUnifiedSync('all')}
+                    disabled={syncRunning}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#991B1B] px-4 py-2 text-xs font-semibold text-white hover:bg-[#7F1D1D] disabled:opacity-50 whitespace-nowrap"
+                  >
+                    <RefreshCw className={`h-3.5 w-3.5 ${syncRunning ? 'animate-spin' : ''}`} />
+                    {syncRunning ? 'Sync in corso...' : 'Sincronizza Tutto'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleRunUnifiedSync('forno')}
+                    disabled={syncRunning}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-[#E4E5E7] bg-white px-3 py-2 text-xs font-medium text-[#141619] hover:bg-[#F7F7F5] disabled:opacity-50 whitespace-nowrap"
+                  >
+                    Solo pizzorto.it
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleRunUnifiedSync('dropsync')}
+                    disabled={syncRunning}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-[#E4E5E7] bg-white px-3 py-2 text-xs font-medium text-[#141619] hover:bg-[#F7F7F5] disabled:opacity-50 whitespace-nowrap"
+                  >
+                    Solo DropSync
+                  </button>
                 </div>
-              );
-            })}
+              )}
+            </div>
+
+            {!isSuperAdmin && (
+              <div className="rounded-lg border border-[#E4E5E7] bg-[#F7F7F5] px-4 py-2.5 text-xs text-[#525866]">
+                Visualizzazione in sola lettura (profilo Manager): le modifiche a fonti, ricarichi, vetrine e sincronizzazioni sono riservate al Super Admin.
+              </div>
+            )}
+
+            {syncFeedback && (
+              <p className="rounded-lg border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-xs text-emerald-900">
+                {syncFeedback}
+              </p>
+            )}
+
+            {/* Sources Table */}
+            <div className="overflow-x-auto rounded-lg border border-[#E4E5E7]">
+              <table className="w-full text-left text-xs">
+                <thead className="border-b border-[#E4E5E7] bg-[#F7F7F5] font-semibold text-[#525866]">
+                  <tr>
+                    <th className="px-4 py-3">Fonte / Fornitore</th>
+                    <th className="px-3 py-3 text-center">Import Attivo</th>
+                    {isSuperAdmin && <th className="px-3 py-3">Ricarico Auto %</th>}
+                    <th className="px-3 py-3">Vetrine Point Abilitate</th>
+                    <th className="px-4 py-3 text-right">Articoli / Ultimo Sync</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#E4E5E7]">
+                  {catalogSources.length === 0 ? (
+                    <tr>
+                      <td colSpan={isSuperAdmin ? 5 : 4} className="px-4 py-6 text-center text-[#525866]">
+                        Nessuna fonte configurata.
+                      </td>
+                    </tr>
+                  ) : (
+                    catalogSources.map((src) => {
+                      const isSavingThis = savingSourceId === src.id;
+                      const draftMarkup = markupDrafts[src.id] ?? String(src.markup_pct);
+                      const markupDirty =
+                        markupDrafts[src.id] !== undefined &&
+                        Number.parseFloat(markupDrafts[src.id].replace(',', '.')) !== src.markup_pct;
+                      const kindLabel =
+                        src.kind === 'pizzorto'
+                          ? 'pizzorto.it'
+                          : src.kind === 'dropsync'
+                          ? 'DropSync'
+                          : 'Import Locale';
+                      const kindCls =
+                        src.kind === 'pizzorto'
+                          ? 'border-red-200 bg-red-50 text-[#991B1B]'
+                          : src.kind === 'dropsync'
+                          ? 'border-blue-200 bg-blue-50 text-blue-900'
+                          : 'border-[#E4E5E7] bg-[#F7F7F5] text-[#525866]';
+
+                      return (
+                        <tr key={src.id} className="hover:bg-[#F7F7F5]/60">
+                          <td className="px-4 py-3.5 align-top">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="font-semibold text-sm text-[#141619]">{src.name}</span>
+                              <span className={`rounded border px-1.5 py-0.5 text-[10px] font-semibold ${kindCls}`}>
+                                {kindLabel}
+                              </span>
+                            </div>
+                            <p className="mt-0.5 font-mono text-[11px] text-[#525866]">{src.url_or_domain}</p>
+                            {src.description && (
+                              <p className="mt-0.5 text-[11px] text-[#525866]">{src.description}</p>
+                            )}
+                          </td>
+
+                          <td className="px-3 py-3.5 text-center align-top">
+                            <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                              <input
+                                type="checkbox"
+                                checked={src.is_active}
+                                disabled={!isSuperAdmin || syncRunning || isSavingThis}
+                                onChange={(e) =>
+                                  handleUpdateCatalogSource(src.id, { is_active: e.target.checked })
+                                }
+                                className="h-4 w-4 rounded border-[#D1D5DB] text-[#991B1B]"
+                              />
+                              <span className={src.is_active ? 'font-medium text-emerald-700' : 'text-[#525866]'}>
+                                {src.is_active ? 'Attiva' : 'Spenta'}
+                              </span>
+                            </label>
+                          </td>
+
+                          {isSuperAdmin && (
+                            <td className="px-3 py-3.5 align-top">
+                              <div className="flex items-center gap-1.5">
+                                <input
+                                  type="number"
+                                  step="1"
+                                  min="0"
+                                  max="500"
+                                  disabled={isSavingThis}
+                                  value={draftMarkup}
+                                  onChange={(e) =>
+                                    setMarkupDrafts((prev) => ({ ...prev, [src.id]: e.target.value }))
+                                  }
+                                  className="w-20 rounded-lg border border-[#E4E5E7] bg-white px-2.5 py-1 text-right font-mono text-xs tabular-nums"
+                                />
+                                <span className="text-[#525866]">%</span>
+                                {markupDirty && (
+                                  <button
+                                    type="button"
+                                    disabled={isSavingThis}
+                                    onClick={() => handleSaveSourceMarkup(src)}
+                                    className="inline-flex items-center gap-1 rounded bg-[#141619] px-2.5 py-1 text-[11px] font-medium text-white hover:bg-[#272A30]"
+                                  >
+                                    <Save className="h-3 w-3" />
+                                    Salva
+                                  </button>
+                                )}
+                              </div>
+                            </td>
+                          )}
+
+                          <td className="px-3 py-3.5 align-top">
+                            <div className="flex flex-wrap items-center gap-3">
+                              {(
+                                [
+                                  { field: 'enabled_cesate' as const, label: 'Cesate', val: src.enabled_cesate },
+                                  {
+                                    field: 'enabled_garbagnate' as const,
+                                    label: 'Garbagnate',
+                                    val: src.enabled_garbagnate,
+                                  },
+                                  { field: 'enabled_arese' as const, label: 'Arese', val: src.enabled_arese },
+                                ]
+                              ).map((pt) => (
+                                <label
+                                  key={pt.field}
+                                  className="inline-flex items-center gap-1.5 cursor-pointer select-none"
+                                >
+                                  <input
+                                    type="checkbox"
+                                    checked={pt.val}
+                                    disabled={!isSuperAdmin || syncRunning || isSavingThis}
+                                    onChange={(e) =>
+                                      handleUpdateCatalogSource(src.id, {
+                                        [pt.field]: e.target.checked,
+                                      })
+                                    }
+                                    className="h-4 w-4 rounded border-[#D1D5DB] text-[#991B1B]"
+                                  />
+                                  <span className={pt.val ? 'font-medium text-[#141619]' : 'text-[#9CA3AF]'}>
+                                    {pt.label}
+                                  </span>
+                                </label>
+                              ))}
+                            </div>
+                          </td>
+
+                          <td className="px-4 py-3.5 text-right align-top">
+                            <p className="font-mono font-semibold text-[#141619] tabular-nums">
+                              {src.product_count} art.
+                            </p>
+                            <p className="mt-0.5 font-mono text-[11px] text-[#525866] tabular-nums">
+                              {src.last_synced_at
+                                ? new Date(src.last_synced_at).toLocaleString('it-IT')
+                                : 'Mai eseguito'}
+                            </p>
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+            </div>
           </div>
 
+          {/* Unified Sync Logs */}
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+            <div className="rounded-xl border border-[#E4E5E7] bg-white p-5 space-y-3">
+              <h3 className="text-xs font-semibold text-[#525866]">
+                Ultime Sincronizzazioni Menu Forno (pizzorto.it)
+              </h3>
+              <div className="max-h-48 overflow-y-auto divide-y divide-[#E4E5E7] rounded-lg border border-[#E4E5E7]">
+                {syncLogs.length === 0 ? (
+                  <p className="p-3 text-xs text-[#525866]">Nessun log disponibile.</p>
+                ) : (
+                  syncLogs.map((log) => (
+                    <div key={log.id} className="px-3.5 py-2 text-xs flex items-center justify-between gap-3">
+                      <div>
+                        <span className="font-mono text-[#141619] tabular-nums">
+                          {new Date(log.ran_at).toLocaleString('it-IT')}
+                        </span>
+                        <span className="text-[#525866]"> · {log.trigger_type}</span>
+                      </div>
+                      <div className="font-mono text-[#525866] tabular-nums">
+                        +{log.added_count} / -{log.deactivated_count} / ={log.unchanged_count}
+                      </div>
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+
+            <div className="rounded-xl border border-[#E4E5E7] bg-white p-5 space-y-3">
+              <h3 className="text-xs font-semibold text-[#525866]">
+                Ultime Sincronizzazioni Bottega (DropSync Engine)
+              </h3>
+              <div className="max-h-48 overflow-y-auto divide-y divide-[#E4E5E7] rounded-lg border border-[#E4E5E7]">
+                {bottegaSyncLogs.length === 0 ? (
+                  <p className="p-3 text-xs text-[#525866]">Nessun log DropSync disponibile.</p>
+                ) : (
+                  bottegaSyncLogs.map((log) => (
+                    <div key={log.id} className="px-3.5 py-2 text-xs flex items-center justify-between gap-3">
+                      <div className="min-w-0">
+                        <span className="font-mono text-[#141619] tabular-nums">
+                          {new Date(log.ran_at).toLocaleString('it-IT')}
+                        </span>
+                        <span className="text-[#525866]">
+                          {' '}
+                          · {log.trigger_type} ({log.status})
+                        </span>
+                        {log.error_message && (
+                          <p className="truncate text-[11px] text-[#991B1B]">{log.error_message}</p>
+                        )}
+                      </div>
+                      <div className="font-mono text-[#525866] tabular-nums shrink-0">
+                        +{log.added_count} / ~{log.updated_count} / -{log.deactivated_count}
+                      </div>
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+          </div>
+
+          {/* Manual Import + Exclusive Local Product (Super Admin only) */}
+          {isSuperAdmin && (
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+              {/* Manual Fallback JSON / CSV Import */}
+              <form
+                onSubmit={handleManualCatalogImport}
+                className="rounded-xl border border-[#E4E5E7] bg-white p-6 space-y-4"
+              >
+                <div className="flex items-center gap-2">
+                  <Upload className="h-4 w-4 text-[#141619]" />
+                  <h2 className="font-display text-xl font-semibold text-[#141619]">
+                    Import Manuale Catalogo (Fallback JSON / CSV)
+                  </h2>
+                </div>
+                <p className="text-xs text-[#525866]">
+                  Importa un nuovo listino fornitore o aggiorna manualmente articoli Bottega applicando il ricarico automatico (+50% difetto 0,10 €).
+                </p>
+                <div className="grid grid-cols-2 gap-3">
+                  <select
+                    value={importFormat}
+                    onChange={(e) => setImportFormat(e.target.value as 'json' | 'csv')}
+                    className="rounded-lg border border-[#E4E5E7] bg-white px-3 py-2 text-xs"
+                  >
+                    <option value="json">Formato JSON</option>
+                    <option value="csv">Formato CSV</option>
+                  </select>
+                  <input
+                    type="text"
+                    value={importSupplierName}
+                    onChange={(e) => setImportSupplierName(e.target.value)}
+                    placeholder="Nome fornitore"
+                    className="rounded-lg border border-[#E4E5E7] px-3 py-2 text-xs"
+                  />
+                </div>
+                <textarea
+                  rows={5}
+                  value={importText}
+                  onChange={(e) => setImportText(e.target.value)}
+                  placeholder={
+                    importFormat === 'json'
+                      ? '[{"title":"Olio EVO Salento","category":"Oli","supplier_price":12.00,"variants":[{"title":"0,50L","price":12.00}]}]'
+                      : 'title;category;supplier_price;sku\nOlio EVO 0,50L;Oli;12.00;MB-EVO-050'
+                  }
+                  className="w-full rounded-lg border border-[#E4E5E7] p-3 font-mono text-xs text-[#141619]"
+                />
+                <button
+                  type="submit"
+                  disabled={importRunning || !importText.trim()}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#141619] px-4 py-2.5 text-xs font-medium text-white hover:bg-[#272A30] disabled:opacity-40"
+                >
+                  <Upload className="h-3.5 w-3.5" />
+                  {importRunning ? 'Importazione...' : 'Importa catalogo manuale'}
+                </button>
+              </form>
+
+              {/* Add Exclusive Local Product */}
+              <div className="rounded-xl border border-[#E4E5E7] bg-white p-6 space-y-4">
+                <div>
+                  <h2 className="font-display text-xl font-semibold text-[#141619]">
+                    Aggiungi Prodotto Esclusivo di Sede
+                  </h2>
+                  <p className="mt-1 text-xs text-[#525866]">
+                    Disponibile esclusivamente nella vetrina del Point selezionato e protetto dal sync automatico.
+                  </p>
+                </div>
+
+                {catalogFeedback && (
+                  <p className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-900">
+                    {catalogFeedback}
+                  </p>
+                )}
+
+                <form onSubmit={handleAddLocalProduct} className="space-y-3">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="mb-1 block text-xs font-medium text-[#141619]">Nome prodotto</label>
+                      <input
+                        type="text"
+                        required
+                        value={newProdName}
+                        onChange={(e) => setNewProdName(e.target.value)}
+                        placeholder="Es. Pane alle Olive Taggiasche"
+                        className="w-full rounded-lg border border-[#E4E5E7] px-3 py-2 text-sm"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-xs font-medium text-[#141619]">Sede esclusiva</label>
+                      <select
+                        value={newProdOwnerLoc}
+                        onChange={(e) => setNewProdOwnerLoc(e.target.value as LocationId)}
+                        className="w-full rounded-lg border border-[#E4E5E7] bg-white px-3 py-2 text-sm"
+                      >
+                        {locations.map((l) => (
+                          <option key={l.id} value={l.id}>
+                            {l.name}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <label className="mb-1 block text-xs font-medium text-[#141619]">Categoria</label>
+                      <input
+                        type="text"
+                        required
+                        value={newProdCategory}
+                        onChange={(e) => setNewProdCategory(e.target.value)}
+                        className="w-full rounded-lg border border-[#E4E5E7] px-3 py-2 text-sm"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-xs font-medium text-[#141619]">Prezzo (€)</label>
+                      <input
+                        type="text"
+                        required
+                        value={newProdPrice}
+                        onChange={(e) => setNewProdPrice(e.target.value)}
+                        className="w-full rounded-lg border border-[#E4E5E7] px-3 py-2 font-mono text-sm"
+                      />
+                    </div>
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-xs font-medium text-[#141619]">Descrizione</label>
+                    <textarea
+                      rows={2}
+                      value={newProdDesc}
+                      onChange={(e) => setNewProdDesc(e.target.value)}
+                      placeholder="Ingredienti, peso o dettagli di preparazione"
+                      className="w-full rounded-lg border border-[#E4E5E7] px-3 py-2 text-sm"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-xs font-medium text-[#525866]">
+                      URL foto prodotto (facoltativo)
+                    </label>
+                    <input
+                      type="url"
+                      value={newProdImageUrl}
+                      onChange={(e) => setNewProdImageUrl(e.target.value)}
+                      placeholder="https://... (se vuoto usa foto categoria)"
+                      className="w-full rounded-lg border border-[#E4E5E7] px-3 py-2 text-xs"
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#141619] px-4 py-2.5 text-xs font-medium text-white hover:bg-[#272A30]"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                    Salva prodotto esclusivo
+                  </button>
+                </form>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* TAB 4: UNIFIED GLOBAL LISTINO (ALL PRODUCTS & VARIANTS) */}
+      {activeTab === 'listino' && (
+        <div className="space-y-6">
+          <div className="rounded-xl border border-[#E4E5E7] bg-white p-6 space-y-4">
+            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+              <div>
+                <h2 className="font-display text-xl font-semibold text-[#141619]">
+                  Listino Prezzi Unico Multi-Sede ({filteredListino.length} / {listinoItems.length} righe)
+                </h2>
+                <p className="mt-1 text-xs text-[#525866]">
+                  Prezzo di vendita uguale su Cesate, Garbagnate, Arese e Domicilio · Una riga per formato/variante · Passa il mouse sul nome articolo per leggere la descrizione completa.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={loadListinoData}
+                disabled={loadingListino}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[#E4E5E7] bg-white px-3.5 py-2 text-xs font-medium text-[#141619] hover:bg-[#F7F7F5] self-start lg:self-auto"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${loadingListino ? 'animate-spin' : ''}`} />
+                Aggiorna Listino
+              </button>
+            </div>
+
+            {!isSuperAdmin && (
+              <div className="rounded-lg border border-[#E4E5E7] bg-[#F7F7F5] px-4 py-2.5 text-xs text-[#525866]">
+                Modalità sola lettura (Manager): puoi consultare i prezzi di vendita al pubblico e le scorte minime, ma solo il Super Admin può modificare il listino.
+              </div>
+            )}
+
+            {listinoFeedback && (
+              <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs text-emerald-900 flex items-center justify-between gap-3">
+                <span>{listinoFeedback}</span>
+                <button
+                  type="button"
+                  onClick={() => setListinoFeedback(null)}
+                  className="font-semibold underline underline-offset-4"
+                >
+                  Chiudi
+                </button>
+              </div>
+            )}
+
+            {/* Filters */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 pt-1">
+              <div className="relative">
+                <Search className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-[#9CA3AF]" />
+                <input
+                  type="text"
+                  value={listinoSearch}
+                  onChange={(e) => setListinoSearch(e.target.value)}
+                  placeholder="Cerca nome, formato o SKU..."
+                  className="w-full rounded-lg border border-[#E4E5E7] pl-8 pr-3 py-2 text-xs text-[#141619]"
+                />
+              </div>
+
+              <select
+                value={listinoSourceFilter}
+                onChange={(e) => setListinoSourceFilter(e.target.value)}
+                className="rounded-lg border border-[#E4E5E7] bg-white px-3 py-2 text-xs text-[#141619]"
+              >
+                <option value="all">Tutti i fornitori / fonti</option>
+                {listinoSourceOptions.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.label}
+                  </option>
+                ))}
+              </select>
+
+              <select
+                value={listinoCategoryFilter}
+                onChange={(e) => setListinoCategoryFilter(e.target.value)}
+                className="rounded-lg border border-[#E4E5E7] bg-white px-3 py-2 text-xs text-[#141619]"
+              >
+                <option value="all">Tutte le categorie</option>
+                {listinoCategoryOptions.map((c) => (
+                  <option key={c} value={c}>
+                    {c}
+                  </option>
+                ))}
+              </select>
+
+              <select
+                value={listinoStatusFilter}
+                onChange={(e) =>
+                  setListinoStatusFilter(
+                    e.target.value as 'all' | 'active' | 'inactive' | 'custom' | 'missing_price'
+                  )
+                }
+                className="rounded-lg border border-[#E4E5E7] bg-white px-3 py-2 text-xs text-[#141619]"
+              >
+                <option value="all">Stato: Tutti</option>
+                <option value="active">Solo Ordinabili</option>
+                <option value="inactive">Solo Disattivi</option>
+                <option value="custom">Solo Prezzo Custom</option>
+                <option value="missing_price">Solo Prezzo Mancante</option>
+              </select>
+            </div>
+          </div>
+
+          <div className="rounded-xl border border-[#E4E5E7] bg-white overflow-hidden">
+            {loadingListino && listinoItems.length === 0 ? (
+              <div className="p-12 text-center text-sm text-[#525866]">
+                Caricamento listino unico...
+              </div>
+            ) : filteredListino.length === 0 ? (
+              <div className="p-12 text-center text-sm text-[#525866]">
+                Nessun articolo trovato con i filtri selezionati.
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead className="border-b border-[#E4E5E7] bg-[#F7F7F5] font-semibold text-[#525866]">
+                    <tr>
+                      <th className="px-4 py-3 min-w-[260px]">Articolo / Formato</th>
+                      <th className="px-3 py-3 min-w-[160px]">Fornitore / Categoria</th>
+                      {isSuperAdmin && <th className="px-3 py-3 text-right">Base &amp; Calcolato</th>}
+                      <th className="px-3 py-3 min-w-[240px]">Prezzo Vendita (€)</th>
+                      <th className="px-3 py-3">Giac. Min.</th>
+                      <th className="px-4 py-3 text-right">Stato</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#E4E5E7]">
+                    {filteredListino.map((row) => {
+                      const isSaving = savingListinoKey === row.row_key;
+                      const isCustom = row.pricing_mode === 'manual';
+                      const priceInputVal =
+                        listinoPriceDrafts[row.row_key] !== undefined
+                          ? listinoPriceDrafts[row.row_key]
+                          : row.selling_price > 0
+                          ? row.selling_price.toFixed(2)
+                          : '';
+                      const priceDirty = listinoPriceDrafts[row.row_key] !== undefined;
+
+                      const minStockInputVal =
+                        listinoMinStockDrafts[row.row_key] !== undefined
+                          ? listinoMinStockDrafts[row.row_key]
+                          : String(row.min_stock);
+                      const minStockDirty =
+                        listinoMinStockDrafts[row.row_key] !== undefined &&
+                        Number.parseInt(listinoMinStockDrafts[row.row_key], 10) !== row.min_stock;
+
+                      return (
+                        <tr
+                          key={row.row_key}
+                          className={`hover:bg-[#F7F7F5]/60 ${!row.is_active ? 'bg-[#F7F7F5]/40' : ''}`}
+                        >
+                          <td className="px-4 py-3 align-top">
+                            <div className="group/tip relative inline-flex items-start gap-1.5">
+                              <span
+                                className={`font-semibold text-sm cursor-help underline decoration-dotted decoration-[#D1D5DB] underline-offset-4 ${
+                                  row.is_active ? 'text-[#141619]' : 'text-[#9CA3AF] line-through'
+                                }`}
+                              >
+                                {row.name}
+                              </span>
+                              <Info className="h-3.5 w-3.5 text-[#9CA3AF] mt-0.5 shrink-0" />
+                              <div className="pointer-events-none hidden group-hover/tip:block absolute left-0 top-full z-30 mt-1.5 w-80 rounded-lg border border-[#141619] bg-[#141619] p-3 text-xs font-normal text-white shadow-lg whitespace-pre-wrap">
+                                <p className="font-semibold text-white mb-1">{row.name}</p>
+                                <p className="text-[#E4E5E7]">
+                                  {row.description?.trim() || 'Nessuna descrizione presente per questo articolo.'}
+                                </p>
+                              </div>
+                            </div>
+
+                            {row.variant_title && (
+                              <p className="mt-0.5 font-medium text-[#991B1B]">
+                                Formato: {row.variant_title}
+                              </p>
+                            )}
+
+                            <p className="mt-0.5 text-[11px] text-[#525866]">
+                              {row.channel === 'bottega_dropship' ? 'Bottega' : 'Menu Forno'}
+                              {row.sku ? (
+                                <>
+                                  {' · SKU '}
+                                  <span className="font-mono">{row.sku}</span>
+                                </>
+                              ) : null}
+                              {row.owner_location_id ? ` · Esclusivo ${row.owner_location_id}` : ''}
+                            </p>
+                          </td>
+
+                          <td className="px-3 py-3 align-top">
+                            <p className="font-medium text-[#141619]">{row.source_label}</p>
+                            <p className="text-[11px] text-[#525866]">{row.category}</p>
+                            <p className="mt-1 font-mono text-[10px] text-[#525866]">
+                              Point:{' '}
+                              {row.enabled_locations.length > 0
+                                ? row.enabled_locations
+                                    .map((l) => (l === 'cesate' ? 'CS' : l === 'garbagnate' ? 'GB' : 'AR'))
+                                    .join(' · ')
+                                : 'Nessuno'}
+                            </p>
+                          </td>
+
+                          {isSuperAdmin && (
+                            <td className="px-3 py-3 text-right align-top font-mono tabular-nums">
+                              <p className="text-[#525866]">
+                                {row.base_price !== null ? formatEuro(row.base_price) : 'Mancante'}
+                                {row.source_markup_pct !== null && (
+                                  <span className="ml-1 text-[10px]">(+{row.source_markup_pct}%)</span>
+                                )}
+                              </p>
+                              <p className="mt-0.5 font-medium text-[#141619]">
+                                Calc: {row.calculated_price !== null ? formatEuro(row.calculated_price) : '—'}
+                              </p>
+                            </td>
+                          )}
+
+                          <td className="px-3 py-3 align-top">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <input
+                                type="number"
+                                step="0.01"
+                                min="0"
+                                disabled={!isSuperAdmin || isSaving}
+                                value={priceInputVal}
+                                onChange={(e) =>
+                                  setListinoPriceDrafts((prev) => ({
+                                    ...prev,
+                                    [row.row_key]: e.target.value,
+                                  }))
+                                }
+                                placeholder="0.00"
+                                className={`w-20 rounded-lg border px-2 py-1 text-right font-mono text-xs tabular-nums disabled:bg-[#F7F7F5] ${
+                                  isCustom
+                                    ? 'border-amber-400 bg-amber-50/40 font-semibold text-[#141619]'
+                                    : 'border-[#E4E5E7] bg-white'
+                                }`}
+                              />
+                              {isSuperAdmin && priceDirty && (
+                                <button
+                                  type="button"
+                                  disabled={isSaving}
+                                  onClick={() => handleSaveListinoPrice(row)}
+                                  className="rounded bg-[#141619] px-2 py-1 text-[11px] font-medium text-white hover:bg-[#272A30] disabled:opacity-40"
+                                >
+                                  Salva
+                                </button>
+                              )}
+                              {isCustom && (
+                                <span className="rounded border border-amber-300 bg-amber-50 px-1.5 py-0.5 text-[10px] font-semibold text-amber-900">
+                                  Custom
+                                </span>
+                              )}
+                              {isSuperAdmin && isCustom && row.calculated_price !== null && (
+                                <button
+                                  type="button"
+                                  disabled={isSaving}
+                                  onClick={() => handleRecalculateListinoPrice(row)}
+                                  title={`Ricalcola al prezzo automatico (${formatEuro(row.calculated_price)})`}
+                                  className="inline-flex items-center gap-1 rounded border border-[#E4E5E7] bg-white px-2 py-1 text-[11px] font-medium text-[#141619] hover:bg-[#F7F7F5] disabled:opacity-40"
+                                >
+                                  <RotateCcw className="h-3 w-3 text-[#991B1B]" />
+                                  Ricalcola
+                                </button>
+                              )}
+                            </div>
+                          </td>
+
+                          <td className="px-3 py-3 align-top">
+                            <div className="flex items-center gap-1.5">
+                              <input
+                                type="number"
+                                min="0"
+                                step="1"
+                                disabled={!isSuperAdmin || isSaving}
+                                value={minStockInputVal}
+                                onChange={(e) =>
+                                  setListinoMinStockDrafts((prev) => ({
+                                    ...prev,
+                                    [row.row_key]: e.target.value,
+                                  }))
+                                }
+                                className="w-16 rounded-lg border border-[#E4E5E7] bg-white px-2 py-1 text-right font-mono text-xs tabular-nums disabled:bg-[#F7F7F5]"
+                              />
+                              {isSuperAdmin && minStockDirty && (
+                                <button
+                                  type="button"
+                                  disabled={isSaving}
+                                  onClick={() => handleSaveListinoMinStock(row)}
+                                  className="rounded bg-[#141619] px-2 py-1 text-[11px] font-medium text-white hover:bg-[#272A30] disabled:opacity-40"
+                                >
+                                  Salva
+                                </button>
+                              )}
+                            </div>
+                          </td>
+
+                          <td className="px-4 py-3 text-right align-top">
+                            <div className="inline-flex flex-col items-end gap-1">
+                              <button
+                                type="button"
+                                disabled={!isSuperAdmin || isSaving}
+                                onClick={() => handleToggleListinoActive(row)}
+                                className={`rounded border px-2.5 py-1 text-[11px] font-medium whitespace-nowrap transition-colors disabled:opacity-60 ${
+                                  row.is_active
+                                    ? 'border-emerald-200 bg-emerald-50 text-emerald-800 hover:bg-emerald-100'
+                                    : 'border-[#E4E5E7] bg-[#F3F4F6] text-[#525866] hover:text-[#141619]'
+                                }`}
+                              >
+                                {row.is_active ? 'Ordinabile' : 'Disattivo'}
+                              </button>
+                              {row.missing_price && (
+                                <span className="text-[10px] font-semibold text-amber-800">
+                                  Prezzo mancante
+                                </span>
+                              )}
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* TAB 4: CUSTOMERS */}
+      {activeTab === 'qr_customers' && (
+        <div className="space-y-8">
           <div className="rounded-xl border border-[#E4E5E7] bg-white overflow-hidden">
             <div className="flex items-center justify-between border-b border-[#E4E5E7] px-5 py-4">
               <div className="flex items-center gap-2">
                 <Users className="h-4 w-4 text-[#991B1B]" />
-                <h2 className="font-display text-lg font-semibold text-[#141619]">
-                  Clienti &amp; Consensi Marketing ({customers.length})
-                </h2>
+                <div>
+                  <h2 className="font-display text-lg font-semibold text-[#141619]">
+                    Clienti &amp; Consensi Marketing ({customers.length})
+                  </h2>
+                  {!isSuperAdmin && (
+                    <p className="text-xs text-[#525866]">
+                      Filtrato ai clienti con almeno un ordine su {actorLocObj?.short_name || actor.location_id}
+                    </p>
+                  )}
+                </div>
               </div>
-              <button
-                type="button"
-                onClick={() => window.print()}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-[#E4E5E7] px-3 py-1.5 text-xs font-medium text-[#141619] hover:bg-[#F7F7F5]"
-              >
-                <Printer className="h-3.5 w-3.5" />
-                Stampa QR
-              </button>
             </div>
             {customers.length === 0 ? (
               <p className="p-10 text-center text-sm text-[#525866]">
@@ -2864,39 +3823,48 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
 
                 <div className="grid grid-cols-2 gap-3">
                   <div>
-                    <label className="mb-1 block text-xs font-medium text-[#141619]">PIN (4-12 cifre)</label>
+                    <label className="mb-1 block text-xs font-medium text-[#141619]">
+                      {editingUserId ? 'Nuovo PIN (opzionale)' : 'PIN (4-12 cifre)'}
+                    </label>
                     <input
                       type="text"
                       inputMode="numeric"
-                      required
+                      required={!editingUserId}
                       value={userPinInput}
                       onChange={(e) => setUserPinInput(e.target.value)}
-                      placeholder="Es. 454545"
+                      placeholder={editingUserId ? 'Lascia vuoto per mantenere attuale' : 'Es. 454545'}
                       className="w-full rounded-lg border border-[#E4E5E7] px-3 py-2 font-mono text-sm"
                     />
                   </div>
                   <div>
                     <label className="mb-1 block text-xs font-medium text-[#141619]">Ruolo</label>
                     <select
-                      value={userRoleInput}
+                      value={isSuperAdmin ? userRoleInput : 'staff'}
+                      disabled={!isSuperAdmin}
                       onChange={(e) => setUserRoleInput(e.target.value as AdminRole)}
-                      className="w-full rounded-lg border border-[#E4E5E7] bg-white px-3 py-2 text-sm"
+                      className="w-full rounded-lg border border-[#E4E5E7] bg-white px-3 py-2 text-sm disabled:bg-[#F7F7F5]"
                     >
                       {isSuperAdmin && <option value="super_admin">Super Admin</option>}
-                      <option value="manager">Manager di Sede</option>
+                      {isSuperAdmin && <option value="manager">Manager di Sede</option>}
+                      {isSuperAdmin && <option value="warehouse">Magazzino Hub (Garbagnate)</option>}
                       <option value="staff">Dipendente Sede</option>
-                      <option value="lab">Laboratorio Centrale</option>
+                      {isSuperAdmin && <option value="lab">Laboratorio Centrale</option>}
                     </select>
                   </div>
                 </div>
 
-                {(userRoleInput === 'manager' || userRoleInput === 'staff') && (
+                {userRoleInput === 'warehouse' && isSuperAdmin ? (
+                  <div className="rounded-lg border border-[#E4E5E7] bg-[#F7F7F5] px-3 py-2 text-xs text-[#525866]">
+                    Sede ancorata: <strong className="text-[#141619]">Garbagnate (Hub Logistico Centrale)</strong>
+                  </div>
+                ) : (userRoleInput === 'manager' || userRoleInput === 'staff' || !isSuperAdmin) && (
                   <div>
                     <label className="mb-1 block text-xs font-medium text-[#141619]">Sede assegnata</label>
                     <select
-                      value={userLocInput}
+                      value={isSuperAdmin ? userLocInput : actor.location_id || 'cesate'}
+                      disabled={!isSuperAdmin}
                       onChange={(e) => setUserLocInput(e.target.value as LocationId)}
-                      className="w-full rounded-lg border border-[#E4E5E7] bg-white px-3 py-2 text-sm"
+                      className="w-full rounded-lg border border-[#E4E5E7] bg-white px-3 py-2 text-sm disabled:bg-[#F7F7F5]"
                     >
                       {locations.map((loc) => (
                         <option key={loc.id} value={loc.id}>
@@ -2945,7 +3913,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   Elenco Utenze &amp; PIN Attivi ({adminUsers.length})
                 </h2>
                 <p className="text-xs text-[#525866]">
-                  Visualizza e modifica i PIN operativi di Manager, Dipendenti e Laboratorio.
+                  {isSuperAdmin
+                    ? 'Visualizza e modifica i PIN operativi di Manager, Magazzino Hub, Dipendenti e Laboratorio.'
+                    : `Gestisci i dipendenti e i PIN operativi della tua sede (${actorLocObj?.short_name || actor.location_id}).`}
                 </p>
               </div>
               <div className="overflow-x-auto">
@@ -2962,8 +3932,10 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   </thead>
                   <tbody className="divide-y divide-[#E4E5E7]">
                     {adminUsers.map((u) => {
-                      const canEdit = isSuperAdmin || u.role !== 'super_admin';
-                      const canDelete = u.role !== 'super_admin' && u.id !== actor.id;
+                      const canEdit =
+                        isSuperAdmin ||
+                        (isManager && u.role === 'staff' && u.location_id === actor.location_id);
+                      const canDelete = canEdit && u.role !== 'super_admin' && u.id !== actor.id;
                       return (
                         <tr key={u.id} className="hover:bg-[#F7F7F5]/60">
                           <td className="px-4 py-3 font-medium text-[#141619]">{u.name}</td>
@@ -2973,8 +3945,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                               ? locationMap.get(u.location_id)?.short_name || u.location_id
                               : 'Tutte'}
                           </td>
-                          <td className="px-3 py-3 font-mono font-semibold text-[#141619] tabular-nums">
-                            {u.role === 'super_admin' && !isSuperAdmin ? '••••••' : u.pin}
+                          <td className="px-3 py-3 font-mono text-xs text-[#525866]">
+                            {u.pin_configured === false ? 'Non impostato' : 'Configurato (PBKDF2)'}
                           </td>
                           <td className="px-3 py-3">
                             <span
@@ -3017,6 +3989,10 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
             </div>
           </div>
         </div>
+      )}
+
+      {activeTab === 'bottega' && (
+        <BottegaAdminSection actor={actor} locations={locations} onDataChanged={onDataChanged} />
       )}
     </div>
   );

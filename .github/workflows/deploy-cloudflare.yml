@@ -9,7 +9,7 @@ on:
 jobs:
   deploy:
     runs-on: ubuntu-latest
-    name: Build, Migrate D1 & Deploy to Cloudflare Pages
+    name: Backup D1 -> R2, Migrate, Build & Deploy Cloudflare
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -23,27 +23,41 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Typecheck & Build Vite Frontend
-        run: npm run lint && npm run build
+      - name: Pre-deploy D1 SQL Backup to R2 (pizzortopointcesate)
+        continue-on-error: true
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          STAMP=$(date -u +"%Y-%m-%dT%H-%M-%SZ")
+          npx --yes wrangler d1 export pizzorto-cesate-db --remote --output "/tmp/pizzorto-${STAMP}.sql"
+          npx --yes wrangler r2 object put "pizzortopointcesate/backups/${STAMP}.sql" --file "/tmp/pizzorto-${STAMP}.sql" --remote
 
       - name: Apply Cloudflare D1 Migrations
-        uses: cloudflare/wrangler-action@v3
-        with:
-          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          command: d1 migrations apply pizzorto-cesate-db --remote
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: printf "y\n" | npx --yes wrangler d1 migrations apply pizzorto-cesate-db --remote
+
+      - name: Typecheck & Build Vite Frontend
+        run: npm run lint && npm run build
 
       - name: Deploy Cloudflare Pages (Frontend + Functions)
         uses: cloudflare/wrangler-action@v3
         with:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          command: pages deploy dist --project-name=pizzorto-point-cesate
+          command: pages deploy dist --project-name=pizzorto-point-cesate --commit-dirty=true
 
-      - name: Deploy Daily Sync Cron Worker
+      - name: Deploy Daily Sync & 19:00 Lab Report Cron Worker
         uses: cloudflare/wrangler-action@v3
         with:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           workingDirectory: workers/cron-sync
           command: deploy
+
+      - name: Post-deploy Live Smoke Verification
+        run: |
+          curl -sf "https://pizzortocesate.phoenixonline.it/api/health"
+          curl -sf "https://pizzortocesate.phoenixonline.it/api/bootstrap" > /dev/null

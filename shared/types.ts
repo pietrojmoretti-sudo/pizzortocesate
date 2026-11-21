@@ -1,11 +1,27 @@
 export type LocationId = 'cesate' | 'garbagnate' | 'arese';
-export type AdminRole = 'super_admin' | 'manager' | 'staff' | 'lab';
+export type AdminRole = 'super_admin' | 'manager' | 'warehouse' | 'staff' | 'lab';
 export type MenuSource =
   | 'pizzorto_cesate'
   | 'pizzorto_arese'
   | 'pizzorto_garbagnate'
   | 'pizzorto_master'
-  | 'local';
+  | 'local'
+  | 'dropsync'
+  | 'manual_bottega';
+export type ProductChannel = 'point_forno' | 'bottega_dropship';
+export type PricingMode = 'markup_pct' | 'manual';
+export type BottegaFulfillmentMethod =
+  | 'pickup_cesate'
+  | 'pickup_garbagnate'
+  | 'pickup_arese'
+  | 'home_delivery';
+export type BottegaItemFulfillmentType = 'local_stock' | 'weekly_batch';
+export type BottegaLogisticsStatus =
+  | 'pending'
+  | 'received_at_hub'
+  | 'received_at_point'
+  | 'picked_up'
+  | 'cancelled';
 export type SyncStatus = 'active' | 'removed_from_source' | 'source_disabled' | 'local';
 export type OrderStatus = 'pending' | 'sent_to_lab' | 'ready_for_pickup' | 'picked_up' | 'cancelled';
 export type PaymentStatus = 'pay_on_pickup' | 'pending_phase2' | 'awaiting_payment' | 'paid';
@@ -29,7 +45,10 @@ export interface LocationRow {
 export interface AdminUserRow {
   id: string;
   name: string;
-  pin: string;
+  pin?: string;
+  pin_configured?: boolean;
+  pin_updated_at?: string | null;
+  token_version?: number;
   role: AdminRole;
   location_id: LocationId | null;
   is_active: number;
@@ -50,12 +69,33 @@ export interface LocationMenuConfig {
   manual_override: boolean;
 }
 
+export interface BottegaVariantRow {
+  id: string;
+  menu_item_id: string;
+  external_variant_id: string;
+  sku: string | null;
+  title: string;
+  options_json: string;
+  supplier_price: number | null;
+  manual_price: number | null;
+  pricing_mode: PricingMode;
+  price: number;
+  availability: string;
+  supplier_stock_qty: number | null;
+  min_stock?: number;
+  image_url: string | null;
+  sort_order: number;
+  is_active: number;
+  updated_at: string;
+  stock_by_warehouse?: Record<LocationId, number>;
+}
+
 export interface MenuItem {
   id: string;
   name: string;
   category: string;
   description: string;
-  price: number; // In storefront location view: effective_price; in master view: official/base price
+  price: number; // Listino unico di vendita (uguale su tutti i Point)
   official_price?: number | null;
   canonical_slug?: string | null;
   source: MenuSource;
@@ -72,6 +112,22 @@ export interface MenuItem {
   updated_at: string;
   location_configs?: Record<LocationId, LocationMenuConfig>;
   enabled_locations?: LocationId[];
+  min_stock?: number;
+  // Fase 3: Bottega Tipica / DropSync
+  channel?: ProductChannel;
+  external_id?: string | null;
+  supplier_id?: string | null;
+  supplier_name?: string | null;
+  supplier_sku?: string | null;
+  supplier_price?: number | null;
+  pricing_mode?: PricingMode;
+  markup_pct?: number | null;
+  supplier_availability?: string | null;
+  has_variants?: number;
+  missing_price?: number;
+  dropsync_updated_at?: string | null;
+  variants?: BottegaVariantRow[];
+  stock_by_warehouse?: Record<LocationId, number>;
 }
 
 export interface LocationMenuItemRow {
@@ -157,6 +213,11 @@ export interface OrderItemRow {
   quantity: number;
   unit_price: number;
   line_total: number;
+  variant_id?: string | null;
+  variant_label?: string | null;
+  fulfillment_type?: BottegaItemFulfillmentType | null;
+  batch_week?: string | null;
+  logistics_status?: BottegaLogisticsStatus | null;
 }
 
 export interface OrderNotificationEntry {
@@ -257,6 +318,16 @@ export interface OrderRow {
   updated_at: string;
   items?: OrderItemRow[];
   notifications?: NotificationDeliveryRow[];
+  order_token?: string;
+  requires_verification?: boolean;
+  verification_unavailable?: boolean;
+  // Fase 3: Bottega Tipica / Dropshipping
+  channel?: ProductChannel;
+  fulfillment_method?: BottegaFulfillmentMethod | null;
+  delivery_address?: string | null;
+  delivery_fee?: number;
+  subtotal_amount?: number | null;
+  batch_week?: string | null;
 }
 
 export interface CustomerRow {
@@ -318,6 +389,199 @@ export interface LabReportResponse {
   email_preview_body: string;
 }
 
+export interface BottegaSupplierRow {
+  id: string;
+  name: string;
+  domain: string;
+  base_url: string;
+  strategy: string;
+  product_count: number;
+  is_active: number;
+  default_markup_pct: number;
+  enabled_cesate?: number;
+  enabled_garbagnate?: number;
+  enabled_arese?: number;
+  delivery_hub: LocationId;
+  cutoff_dow: number;
+  cutoff_time: string;
+  last_synced_at: string | null;
+  last_cursor: string | null;
+  last_etag: string | null;
+  updated_at: string;
+}
+
+export interface CatalogSourceRow {
+  id: string;
+  kind: 'pizzorto' | 'dropsync' | 'manual_import';
+  name: string;
+  description: string;
+  url_or_domain: string;
+  is_active: boolean;
+  markup_pct: number;
+  enabled_cesate: boolean;
+  enabled_garbagnate: boolean;
+  enabled_arese: boolean;
+  product_count: number;
+  last_synced_at: string | null;
+  updated_at: string;
+}
+
+export interface UnifiedListinoRow {
+  row_key: string; // `${menu_item_id}` or `${menu_item_id}::${variant_id}`
+  menu_item_id: string;
+  variant_id: string | null;
+  variant_title: string | null;
+  sku: string | null;
+  channel: ProductChannel;
+  name: string;
+  category: string;
+  description: string;
+  image_url: string | null;
+  source_id: string;
+  source_label: string;
+  base_price: number | null;
+  source_markup_pct: number | null;
+  calculated_price: number | null;
+  selling_price: number;
+  pricing_mode: PricingMode;
+  min_stock: number;
+  is_active: boolean;
+  missing_price: boolean;
+  enabled_locations: LocationId[];
+  owner_location_id: LocationId | null;
+  updated_at: string;
+}
+
+export interface BottegaMinStockAlert {
+  warehouse_id: LocationId;
+  menu_item_id: string;
+  variant_id: string;
+  item_name: string;
+  variant_title: string | null;
+  category: string;
+  supplier_name: string | null;
+  available_quantity: number;
+  min_stock: number;
+  deficit: number;
+}
+
+export interface BottegaSyncLogRow {
+  id: string;
+  ran_at: string;
+  trigger_type: 'cron' | 'manual' | 'manual_import';
+  sources_count: number;
+  added_count: number;
+  updated_count: number;
+  deactivated_count: number;
+  missing_price_count: number;
+  status: 'success' | 'partial' | 'error';
+  error_message: string | null;
+  details_json: string;
+}
+
+export interface BottegaWarehouseStockRow {
+  warehouse_id: LocationId;
+  menu_item_id: string;
+  variant_id: string;
+  quantity: number;
+  reserved_quantity: number;
+  available_quantity: number;
+  min_stock?: number;
+  updated_at: string;
+  item_name?: string;
+  variant_title?: string | null;
+  category?: string;
+  supplier_name?: string | null;
+  supplier_sku?: string | null;
+}
+
+export interface BottegaStockMovementRow {
+  id: string;
+  warehouse_id: LocationId;
+  menu_item_id: string;
+  variant_id: string;
+  movement_type: string;
+  quantity_delta: number;
+  batch_week: string | null;
+  reference_id: string | null;
+  actor_id: string | null;
+  note: string;
+  created_at: string;
+  item_name?: string;
+  variant_title?: string | null;
+}
+
+export interface BottegaPointRequestRow {
+  id: string;
+  batch_week: string;
+  location_id: LocationId;
+  menu_item_id: string;
+  variant_id: string;
+  quantity: number;
+  logistics_status: 'requested' | 'received_at_hub' | 'received_at_point' | 'picked_up' | 'cancelled';
+  requested_by: string | null;
+  note: string;
+  created_at: string;
+  updated_at: string;
+  item_name?: string;
+  variant_title?: string | null;
+  category?: string;
+  supplier_name?: string | null;
+  supplier_sku?: string | null;
+}
+
+export interface BottegaBatchLineSummary {
+  key: string; // `${menu_item_id}::${variant_id}`
+  menu_item_id: string;
+  variant_id: string;
+  item_name: string;
+  variant_title: string | null;
+  category: string;
+  supplier_id: string | null;
+  supplier_name: string | null;
+  supplier_sku: string | null;
+  supplier_price: number | null;
+  selling_price: number;
+  customer_qty: number;
+  point_stock_qty: number;
+  total_to_order_qty: number;
+  garbagnate_available_stock: number;
+  by_location_customer: Record<LocationId, number>;
+  by_location_stock: Record<LocationId, number>;
+}
+
+export interface BottegaLogisticsOverview {
+  current_batch_week: string;
+  selected_batch_week: string;
+  cutoff_label: string;
+  next_cutoff_iso: string;
+  suppliers: BottegaSupplierRow[];
+  sync_logs: BottegaSyncLogRow[];
+  missing_price_items: MenuItem[];
+  warehouse_stock: BottegaWarehouseStockRow[];
+  below_min_stock_alerts: BottegaMinStockAlert[];
+  recent_movements: BottegaStockMovementRow[];
+  batch_aggregate_lines: BottegaBatchLineSummary[];
+  point_requests: BottegaPointRequestRow[];
+  orders: OrderRow[];
+  unpaid_pending_orders: OrderRow[];
+  total_batch_revenue: number;
+  total_batch_supplier_cost: number;
+  hide_financials?: boolean;
+}
+
+export interface BottegaSettings {
+  markup_pct: number;
+  delivery_fee: number;
+  free_delivery_threshold: number;
+  cutoff_dow: number;
+  cutoff_time: string;
+  last_sync_at: string | null;
+  next_batch_week: string;
+  cutoff_label: string;
+  dropsync_configured?: boolean;
+}
+
 export interface PublicSettings {
   point_name: string;
   point_address: string;
@@ -331,4 +595,6 @@ export interface PublicSettings {
   last_sync_at: string | null;
   lab_report_email?: string;
   payment_capabilities?: PaymentCapabilities;
+  bottega?: BottegaSettings;
 }
+

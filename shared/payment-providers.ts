@@ -1,3 +1,4 @@
+import { AppError } from './security';
 import type { OrderRow, PaymentCapabilities, PaymentProvider } from './types';
 
 export interface PaymentEnv {
@@ -33,13 +34,24 @@ export interface VerifiedSessionResult {
   order_code?: string;
 }
 
+export function cleanPaymentEnvValue(value: string | undefined): string {
+  const trimmed = (value || '').trim();
+  if (!trimmed) return '';
+  if (/^x+$/i.test(trimmed)) return '';
+  const lower = trimmed.toLowerCase();
+  if (lower === 'placeholder' || lower === 'changeme' || lower.startsWith('your-')) {
+    return '';
+  }
+  return trimmed;
+}
+
 export function getPaymentCapabilities(env: PaymentEnv): PaymentCapabilities {
-  const stripe = Boolean((env.STRIPE_SECRET_KEY || '').trim());
-  const revolut = Boolean((env.REVOLUT_API_KEY || '').trim());
+  const stripe = Boolean(cleanPaymentEnvValue(env.STRIPE_SECRET_KEY));
+  const revolut = Boolean(cleanPaymentEnvValue(env.REVOLUT_API_KEY));
   const satispay = Boolean(
-    (env.SATISPAY_KEY_ID || '').trim() && (env.SATISPAY_PRIVATE_KEY || '').trim()
+    cleanPaymentEnvValue(env.SATISPAY_KEY_ID) && cleanPaymentEnvValue(env.SATISPAY_PRIVATE_KEY)
   );
-  const demo_mode = (env.PAYMENT_DEMO_MODE || '').trim().toLowerCase() === 'true';
+  const demo_mode = cleanPaymentEnvValue(env.PAYMENT_DEMO_MODE).toLowerCase() === 'true';
 
   const active_providers: PaymentProvider[] = [];
   if (stripe) active_providers.push('stripe');
@@ -150,13 +162,16 @@ export async function createCheckoutForOrder(
   env: PaymentEnv,
   order: OrderRow,
   provider: PaymentProvider,
-  appOrigin: string
+  appOrigin: string,
+  orderToken?: string
 ): Promise<CheckoutSessionResult> {
-  const origin = (appOrigin || env.APP_URL || 'http://localhost:3000').replace(/\/+$/, '');
+  const origin = (appOrigin || cleanPaymentEnvValue(env.APP_URL) || 'http://localhost:3000').replace(/\/+$/, '');
   const amountCents = Math.round(Number(order.total_amount) * 100);
   if (amountCents <= 0) {
-    throw new Error('Importo ordine non valido per il pagamento online.');
+    throw new AppError('Importo ordine non valido per il pagamento online.', 400);
   }
+
+  const tokenQuery = orderToken ? `&token=${encodeURIComponent(orderToken)}` : '';
 
   const itemsSummary = (order.items || [])
     .map((i) => `${i.quantity}x ${i.item_name}`)
@@ -164,19 +179,19 @@ export async function createCheckoutForOrder(
     .slice(0, 450);
 
   if (provider === 'stripe') {
-    const secret = (env.STRIPE_SECRET_KEY || '').trim();
-    if (!secret) throw new Error('Stripe non è ancora configurato (STRIPE_SECRET_KEY mancante).');
+    const secret = cleanPaymentEnvValue(env.STRIPE_SECRET_KEY);
+    if (!secret) throw new AppError('Stripe non è ancora configurato (STRIPE_SECRET_KEY mancante).', 400);
 
     const params = new URLSearchParams();
     params.set('mode', 'payment');
     params.set('client_reference_id', order.id);
     params.set(
       'success_url',
-      `${origin}/?payment=success&code=${encodeURIComponent(order.order_code)}&provider=stripe&session_id={CHECKOUT_SESSION_ID}`
+      `${origin}/?payment=success&code=${encodeURIComponent(order.order_code)}&provider=stripe&session_id={CHECKOUT_SESSION_ID}${tokenQuery}`
     );
     params.set(
       'cancel_url',
-      `${origin}/?payment=cancel&code=${encodeURIComponent(order.order_code)}&provider=stripe`
+      `${origin}/?payment=cancel&code=${encodeURIComponent(order.order_code)}&provider=stripe${tokenQuery}`
     );
     params.set('line_items[0][price_data][currency]', 'eur');
     params.set('line_items[0][price_data][unit_amount]', String(amountCents));
@@ -221,10 +236,10 @@ export async function createCheckoutForOrder(
   }
 
   if (provider === 'revolut') {
-    const apiKey = (env.REVOLUT_API_KEY || '').trim();
-    if (!apiKey) throw new Error('Revolut Business non è ancora configurato (REVOLUT_API_KEY mancante).');
+    const apiKey = cleanPaymentEnvValue(env.REVOLUT_API_KEY);
+    if (!apiKey) throw new AppError('Revolut Business non è ancora configurato (REVOLUT_API_KEY mancante).', 400);
 
-    const isSandbox = (env.REVOLUT_ENV || '').toLowerCase() === 'sandbox';
+    const isSandbox = cleanPaymentEnvValue(env.REVOLUT_ENV).toLowerCase() === 'sandbox';
     const baseUrl = isSandbox
       ? 'https://sandbox-merchant.revolut.com'
       : 'https://merchant.revolut.com';
@@ -234,7 +249,7 @@ export async function createCheckoutForOrder(
       currency: 'EUR',
       description: `Ordine ${order.order_code} (${order.location_name || order.location_id})${itemsSummary ? ` - ${itemsSummary}` : ''}`.slice(0, 255),
       merchant_order_ext_ref: order.order_code,
-      redirect_url: `${origin}/?payment=success&code=${encodeURIComponent(order.order_code)}&provider=revolut`,
+      redirect_url: `${origin}/?payment=success&code=${encodeURIComponent(order.order_code)}&provider=revolut${tokenQuery}`,
       metadata: {
         order_id: order.id,
         order_code: order.order_code,
@@ -272,13 +287,13 @@ export async function createCheckoutForOrder(
   }
 
   if (provider === 'satispay') {
-    const keyId = (env.SATISPAY_KEY_ID || '').trim();
-    const privateKey = (env.SATISPAY_PRIVATE_KEY || '').trim();
+    const keyId = cleanPaymentEnvValue(env.SATISPAY_KEY_ID);
+    const privateKey = cleanPaymentEnvValue(env.SATISPAY_PRIVATE_KEY);
     if (!keyId || !privateKey) {
-      throw new Error('Satispay non è ancora configurato (SATISPAY_KEY_ID / SATISPAY_PRIVATE_KEY mancanti).');
+      throw new AppError('Satispay non è ancora configurato (SATISPAY_KEY_ID / SATISPAY_PRIVATE_KEY mancanti).', 400);
     }
 
-    const isSandbox = (env.SATISPAY_ENV || '').toLowerCase() === 'sandbox';
+    const isSandbox = cleanPaymentEnvValue(env.SATISPAY_ENV).toLowerCase() === 'sandbox';
     const host = isSandbox ? 'staging.authservices.satispay.com' : 'authservices.satispay.com';
     const path = '/g_business/v1/payments';
     const body = JSON.stringify({
@@ -287,7 +302,7 @@ export async function createCheckoutForOrder(
       currency: 'EUR',
       external_code: order.order_code,
       callback_url: `${origin}/api/webhooks/satispay?order_code=${encodeURIComponent(order.order_code)}&payment_id={uuid}`,
-      redirect_url: `${origin}/?payment=success&code=${encodeURIComponent(order.order_code)}&provider=satispay`,
+      redirect_url: `${origin}/?payment=success&code=${encodeURIComponent(order.order_code)}&provider=satispay${tokenQuery}`,
       metadata: {
         order_id: order.id,
         order_code: order.order_code,
@@ -319,20 +334,20 @@ export async function createCheckoutForOrder(
   }
 
   if (provider === 'demo') {
-    if ((env.PAYMENT_DEMO_MODE || '').trim().toLowerCase() !== 'true') {
-      throw new Error('Modalità demo pagamenti non abilitata.');
+    if (cleanPaymentEnvValue(env.PAYMENT_DEMO_MODE).toLowerCase() !== 'true') {
+      throw new AppError('Modalità demo pagamenti non abilitata.', 400);
     }
     const sessionId = `demo_${order.id}_${Date.now()}`;
     return {
       provider: 'demo',
       session_id: sessionId,
-      checkout_url: `${origin}/?payment=demo_checkout&code=${encodeURIComponent(order.order_code)}&provider=demo&session_id=${encodeURIComponent(sessionId)}`,
+      checkout_url: `${origin}/?payment=demo_checkout&code=${encodeURIComponent(order.order_code)}&provider=demo&session_id=${encodeURIComponent(sessionId)}${tokenQuery}`,
       amount_cents: amountCents,
       currency: 'EUR',
     };
   }
 
-  throw new Error(`Provider di pagamento non supportato: ${provider}`);
+  throw new AppError(`Provider di pagamento non supportato: ${provider}`, 400);
 }
 
 export async function verifyProviderSession(
@@ -341,8 +356,8 @@ export async function verifyProviderSession(
   sessionId: string
 ): Promise<VerifiedSessionResult> {
   if (provider === 'stripe') {
-    const secret = (env.STRIPE_SECRET_KEY || '').trim();
-    if (!secret) throw new Error('Stripe non configurato.');
+    const secret = cleanPaymentEnvValue(env.STRIPE_SECRET_KEY);
+    if (!secret) throw new AppError('Stripe non configurato.', 400);
     const res = await fetch(
       `https://api.stripe.com/v1/checkout/sessions/${encodeURIComponent(sessionId)}`,
       {
@@ -379,9 +394,9 @@ export async function verifyProviderSession(
   }
 
   if (provider === 'revolut') {
-    const apiKey = (env.REVOLUT_API_KEY || '').trim();
-    if (!apiKey) throw new Error('Revolut non configurato.');
-    const isSandbox = (env.REVOLUT_ENV || '').toLowerCase() === 'sandbox';
+    const apiKey = cleanPaymentEnvValue(env.REVOLUT_API_KEY);
+    if (!apiKey) throw new AppError('Revolut non configurato.', 400);
+    const isSandbox = cleanPaymentEnvValue(env.REVOLUT_ENV).toLowerCase() === 'sandbox';
     const baseUrl = isSandbox
       ? 'https://sandbox-merchant.revolut.com'
       : 'https://merchant.revolut.com';
@@ -401,7 +416,7 @@ export async function verifyProviderSession(
       message?: string;
     };
     if (!res.ok || !data.id) {
-      throw new Error(data.message || `Verifica ordine Revolut fallita (${res.status})`);
+      throw new AppError(data.message || `Verifica ordine Revolut fallita (${res.status})`, 400);
     }
     const state = (data.state || '').toUpperCase();
     const isPaid = state === 'COMPLETED' || state === 'AUTHORISED';
@@ -420,10 +435,10 @@ export async function verifyProviderSession(
   }
 
   if (provider === 'satispay') {
-    const keyId = (env.SATISPAY_KEY_ID || '').trim();
-    const privateKey = (env.SATISPAY_PRIVATE_KEY || '').trim();
-    if (!keyId || !privateKey) throw new Error('Satispay non configurato.');
-    const isSandbox = (env.SATISPAY_ENV || '').toLowerCase() === 'sandbox';
+    const keyId = cleanPaymentEnvValue(env.SATISPAY_KEY_ID);
+    const privateKey = cleanPaymentEnvValue(env.SATISPAY_PRIVATE_KEY);
+    if (!keyId || !privateKey) throw new AppError('Satispay non configurato.', 400);
+    const isSandbox = cleanPaymentEnvValue(env.SATISPAY_ENV).toLowerCase() === 'sandbox';
     const host = isSandbox ? 'staging.authservices.satispay.com' : 'authservices.satispay.com';
     const path = `/g_business/v1/payments/${encodeURIComponent(sessionId)}`;
     const headers = await signSatispayHeaders(keyId, privateKey, 'GET', path, host, '');
@@ -438,7 +453,7 @@ export async function verifyProviderSession(
       message?: string;
     };
     if (!res.ok || !data.id) {
-      throw new Error(data.message || `Verifica pagamento Satispay fallita (${res.status})`);
+      throw new AppError(data.message || `Verifica pagamento Satispay fallita (${res.status})`, 400);
     }
     const st = (data.status || '').toUpperCase();
     const isPaid = st === 'ACCEPTED';
@@ -456,7 +471,7 @@ export async function verifyProviderSession(
     };
   }
 
-  throw new Error(`Verifica sessione non supportata per ${provider}`);
+  throw new AppError(`Verifica sessione non supportata per ${provider}`, 400);
 }
 
 export async function verifyStripeWebhookSignature(
@@ -464,7 +479,7 @@ export async function verifyStripeWebhookSignature(
   signatureHeader: string | null,
   webhookSecret: string | undefined
 ): Promise<boolean> {
-  const secret = (webhookSecret || '').trim();
+  const secret = cleanPaymentEnvValue(webhookSecret);
   if (!secret) return false;
   if (!signatureHeader) return false;
 
@@ -491,12 +506,22 @@ export async function verifyRevolutWebhookSignature(
   rawBody: string,
   signatureHeader: string | null,
   timestampHeader: string | null,
-  webhookSecret: string | undefined
+  webhookSecret: string | undefined,
+  maxAgeSeconds = 300
 ): Promise<boolean> {
-  const secret = (webhookSecret || '').trim();
+  const secret = cleanPaymentEnvValue(webhookSecret);
   if (!secret || !signatureHeader || !timestampHeader) return false;
 
-  const expectedHex = await hmacSha256Hex(secret, `v1.${timestampHeader}.${rawBody}`);
+  const trimmedTs = timestampHeader.trim();
+  if (!/^\d+$/.test(trimmedTs)) return false;
+  const rawTsNum = Number(trimmedTs);
+  if (!Number.isFinite(rawTsNum) || rawTsNum <= 0) return false;
+  // Revolut sends epoch milliseconds (13 digits) or seconds (10 digits)
+  const tsSeconds = rawTsNum > 1e12 ? Math.floor(rawTsNum / 1000) : rawTsNum;
+  const ageSeconds = Math.abs(Math.floor(Date.now() / 1000) - tsSeconds);
+  if (ageSeconds > maxAgeSeconds) return false;
+
+  const expectedHex = await hmacSha256Hex(secret, `v1.${trimmedTs}.${rawBody}`);
   const sigs = signatureHeader.split(',').map((s) => s.trim());
   return sigs.some((s) => {
     const cleaned = s.startsWith('v1=') ? s.slice(3) : s;

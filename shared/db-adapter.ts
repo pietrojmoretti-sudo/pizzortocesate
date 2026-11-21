@@ -44,7 +44,14 @@ export function createWorkerD1Client(db: CloudflareD1Binding): DbClient {
       return { changes: res.meta?.changes ?? 0 };
     },
     async execRaw(sql: string): Promise<void> {
-      await db.exec(sql);
+      const cleaned = sql.replace(/--[^\n]*/g, '');
+      const statements = cleaned
+        .split(';')
+        .map((s) => s.trim())
+        .filter((s) => s.length > 0);
+      for (const stmt of statements) {
+        await db.prepare(stmt).run();
+      }
     },
   };
 }
