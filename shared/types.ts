@@ -24,10 +24,16 @@ export type BottegaLogisticsStatus =
   | 'cancelled';
 export type SyncStatus = 'active' | 'removed_from_source' | 'source_disabled' | 'local';
 export type OrderStatus = 'pending' | 'sent_to_lab' | 'ready_for_pickup' | 'picked_up' | 'cancelled';
-export type PaymentStatus = 'pay_on_pickup' | 'pending_phase2' | 'awaiting_payment' | 'paid';
-export type PaymentProvider = 'stripe' | 'revolut' | 'satispay' | 'demo';
+export type PaymentStatus =
+  | 'pay_on_pickup'
+  | 'pending_phase2'
+  | 'awaiting_payment'
+  | 'paid'
+  | 'partially_refunded'
+  | 'refunded';
+export type PaymentProvider = 'stripe' | 'dropsync_stripe' | 'revolut' | 'satispay' | 'demo';
 export type PaymentChoice = 'pay_on_pickup' | 'pay_online';
-export type NotificationChannel = 'email' | 'sms' | 'whatsapp';
+export type NotificationChannel = 'email' | 'sms' | 'whatsapp' | 'dropsync';
 
 export interface LocationRow {
   id: LocationId;
@@ -128,6 +134,22 @@ export interface MenuItem {
   dropsync_updated_at?: string | null;
   variants?: BottegaVariantRow[];
   stock_by_warehouse?: Record<LocationId, number>;
+  // DropSync B2B v2.1 extended metadata
+  brand?: string | null;
+  ean_gtin?: string | null;
+  unit_measure?: string | null;
+  pack_quantity?: number | null;
+  format?: string | null;
+  category_slug?: string | null;
+  region?: string | null;
+  is_new?: number;
+  short_description?: string | null;
+  long_description?: string | null;
+  price_net?: number | null;
+  vat_rate?: number | null;
+  images_json?: string | null;
+  attributes_json?: string | null;
+  is_orderable?: number;
 }
 
 export interface LocationMenuItemRow {
@@ -232,7 +254,12 @@ export interface OrderNotificationEntry {
 export interface NotificationDeliveryRow {
   id: string;
   order_id: string | null;
-  event_type: 'order_confirmed' | 'payment_paid' | 'ready_for_pickup' | 'lab_consolidated';
+  event_type:
+    | 'order_confirmed'
+    | 'payment_paid'
+    | 'ready_for_pickup'
+    | 'lab_consolidated'
+    | 'dropsync_order_dispatch';
   channel: NotificationChannel;
   provider: string;
   recipient: string;
@@ -275,6 +302,8 @@ export interface LabDispatchLogRow {
 
 export interface PaymentCapabilities {
   stripe: boolean;
+  dropsync_stripe?: boolean;
+  dropsync_checkout_mode?: 'sandbox' | 'live';
   revolut: boolean;
   satispay: boolean;
   demo_mode: boolean;
@@ -328,6 +357,23 @@ export interface OrderRow {
   delivery_fee?: number;
   subtotal_amount?: number | null;
   batch_week?: string | null;
+  refunded_amount_cents?: number;
+  refunded_at?: string | null;
+  dropsync_order_id?: string | null;
+  dropsync_checkout_session_id?: string | null;
+  application_fee_cents?: number | null;
+}
+
+export interface DropSyncCategoryRow {
+  id: string;
+  slug: string;
+  name: string;
+  parent_id: string | null;
+  full_path: string | null;
+  sort_order: number;
+  is_active: number;
+  products_count: number;
+  updated_at: string;
 }
 
 export interface CustomerRow {
@@ -550,11 +596,29 @@ export interface BottegaBatchLineSummary {
   by_location_stock: Record<LocationId, number>;
 }
 
+export interface FornoPointRequestRow {
+  id: string;
+  order_id: string;
+  order_code: string;
+  location_id: LocationId;
+  pickup_date: string;
+  menu_item_id: string;
+  item_name: string;
+  category: string;
+  quantity: number;
+  order_status: OrderStatus;
+  note: string;
+  requested_by: string;
+  created_at: string;
+  updated_at: string;
+}
+
 export interface BottegaLogisticsOverview {
   current_batch_week: string;
   selected_batch_week: string;
   cutoff_label: string;
   next_cutoff_iso: string;
+  default_forno_pickup_date?: string;
   suppliers: BottegaSupplierRow[];
   sync_logs: BottegaSyncLogRow[];
   missing_price_items: MenuItem[];
@@ -563,6 +627,7 @@ export interface BottegaLogisticsOverview {
   recent_movements: BottegaStockMovementRow[];
   batch_aggregate_lines: BottegaBatchLineSummary[];
   point_requests: BottegaPointRequestRow[];
+  forno_point_requests?: FornoPointRequestRow[];
   orders: OrderRow[];
   unpaid_pending_orders: OrderRow[];
   total_batch_revenue: number;

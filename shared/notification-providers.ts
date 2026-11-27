@@ -118,7 +118,7 @@ export async function sendRealEmail(
 
   const from =
     cleanNotificationEnvValue(env.EMAIL_FROM) ||
-    "Pizz'Orto Point <ordini@pizzortocesate.phoenixonline.it>";
+    "Pizz'Orto Point <ordini@phoenixonline.it>";
 
   const resendKey = cleanNotificationEnvValue(env.RESEND_API_KEY);
   if (resendKey) {

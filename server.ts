@@ -9,8 +9,8 @@ import {
   adjustBottegaWarehouseStock,
   authorizeAndLookupOrder,
   completeDemoPayment,
-  createBottegaPointRequest,
   createOrder,
+  createPointStockRequest,
   deleteAdminUser,
   deleteCalendarOverride,
   exportBottegaBatchCsv,
@@ -33,10 +33,14 @@ import {
   initiateOrderPayment,
   isValidLocationId,
   loginCustomer,
+  markBottegaOrderPaidInStore,
   markOrderPaid,
+  processDropSyncWebhookEvent,
   registerCustomer,
   sanitizeBottegaCatalogForViewer,
   sendLabConsolidatedReport,
+  listDropSyncOrdersAdmin,
+  submitBottegaBatchToDropSync,
   switchUnderThresholdOrderToPickup,
   syncBottegaFromDropSync,
   syncMenuFromPizzorto,
@@ -170,6 +174,7 @@ function createLocalSqliteClient(): DbClient {
     'migrations/0004_security_hardening.sql',
     'migrations/0005_dropshipping.sql',
     'migrations/0006_unified_listino_sources.sql',
+    'migrations/0007_dropsync_connect_v2.sql',
   ]) {
     const migPath = path.resolve(process.cwd(), migFile);
     if (fs.existsSync(migPath)) {
@@ -517,6 +522,40 @@ async function startServer() {
           }
         }
         return res.json({ received: true });
+      } catch (err) {
+        return sendErrorResponse(res, err);
+      }
+    }
+  );
+
+  app.post(
+    '/api/webhooks/dropsync',
+    express.raw({ type: '*/*', limit: '200kb' }),
+    async (req, res) => {
+      try {
+        const clientIp = getClientIp(req);
+        const rawBody = Buffer.isBuffer(req.body)
+          ? req.body.toString('utf8')
+          : typeof req.body === 'string'
+          ? req.body
+          : JSON.stringify(req.body || {});
+        const result = await processDropSyncWebhookEvent(db, runtimeEnv, {
+          rawBody,
+          signatureHeader:
+            typeof req.headers['x-dropsync-signature'] === 'string'
+              ? req.headers['x-dropsync-signature']
+              : null,
+          eventHeader:
+            typeof req.headers['x-dropsync-event'] === 'string'
+              ? req.headers['x-dropsync-event']
+              : null,
+          deliveryHeader:
+            typeof req.headers['x-dropsync-delivery'] === 'string'
+              ? req.headers['x-dropsync-delivery']
+              : null,
+          clientIp,
+        });
+        return res.status(result.status).json(result.body);
       } catch (err) {
         return sendErrorResponse(res, err);
       }
@@ -1436,13 +1475,15 @@ async function startServer() {
       const locQuery = typeof req.query.location === 'string' ? req.query.location : null;
       const locationId: LocationId | 'all' | undefined =
         locQuery === 'all' ? 'all' : isValidLocationId(locQuery) ? locQuery : undefined;
-      const [overview, rawCatalog, settings] = await Promise.all([
+      const canLoadFornoCatalog = actor.role === 'super_admin' || actor.role === 'manager';
+      const [overview, rawCatalog, fornoCatalog, settings] = await Promise.all([
         getBottegaAdminOverview(db, actor, { batchWeek, locationId }),
         actor.role === 'staff' ? Promise.resolve([]) : getBottegaMenuItems(db, { publicOnly: false }),
+        canLoadFornoCatalog ? getMenuItems(db, false, null, 'point_forno') : Promise.resolve([]),
         getBottegaSettings(db, runtimeEnv),
       ]);
       const catalog = sanitizeBottegaCatalogForViewer(rawCatalog, actor);
-      res.json({ overview, catalog, settings });
+      res.json({ overview, catalog, forno_catalog: fornoCatalog, settings });
     } catch (err) {
       sendErrorResponse(res, err);
     }
@@ -1509,8 +1550,8 @@ async function startServer() {
   app.post('/api/admin/bottega/point-requests', async (req, res) => {
     try {
       const actor = getActor(req);
-      const requestRow = await createBottegaPointRequest(db, actor, req.body);
-      res.status(201).json({ request: requestRow });
+      const result = await createPointStockRequest(db, actor, req.body);
+      res.status(201).json(result);
     } catch (err) {
       sendErrorResponse(res, err);
     }
@@ -1520,6 +1561,16 @@ async function startServer() {
     try {
       const actor = getActor(req);
       const result = await updateBottegaLogisticsStatus(db, actor, runtimeEnv, req.body);
+      res.json(result);
+    } catch (err) {
+      sendErrorResponse(res, err);
+    }
+  });
+
+  app.post('/api/admin/bottega/mark-paid', async (req, res) => {
+    try {
+      const actor = getActor(req);
+      const result = await markBottegaOrderPaidInStore(db, actor, runtimeEnv, req.body || {});
       res.json(result);
     } catch (err) {
       sendErrorResponse(res, err);
@@ -1555,6 +1606,28 @@ async function startServer() {
       res.setHeader('Content-Disposition', `attachment; filename="${exported.filename}"`);
       res.setHeader('Cache-Control', 'no-store');
       res.send(exported.csv);
+    } catch (err) {
+      sendErrorResponse(res, err);
+    }
+  });
+
+  app.post('/api/admin/bottega/dropsync-order', async (req, res) => {
+    try {
+      const actor = getActor(req);
+      const batchWeek = typeof req.body?.batch_week === 'string' ? req.body.batch_week : '';
+      const notes = typeof req.body?.notes === 'string' ? req.body.notes : undefined;
+      const result = await submitBottegaBatchToDropSync(db, actor, runtimeEnv, batchWeek, { notes });
+      res.status(201).json(result);
+    } catch (err) {
+      sendErrorResponse(res, err);
+    }
+  });
+
+  app.get('/api/admin/bottega/dropsync-orders', async (req, res) => {
+    try {
+      const actor = getActor(req);
+      const orders = await listDropSyncOrdersAdmin(actor, runtimeEnv);
+      res.json({ orders });
     } catch (err) {
       sendErrorResponse(res, err);
     }

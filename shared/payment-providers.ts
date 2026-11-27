@@ -1,3 +1,4 @@
+import { getDropSyncConfig, type DropSyncEnv } from './dropsync-client';
 import { AppError } from './security';
 import type { OrderRow, PaymentCapabilities, PaymentProvider } from './types';
 
@@ -45,8 +46,11 @@ export function cleanPaymentEnvValue(value: string | undefined): string {
   return trimmed;
 }
 
-export function getPaymentCapabilities(env: PaymentEnv): PaymentCapabilities {
+export function getPaymentCapabilities(env: PaymentEnv & DropSyncEnv): PaymentCapabilities {
   const stripe = Boolean(cleanPaymentEnvValue(env.STRIPE_SECRET_KEY));
+  const dsCfg = getDropSyncConfig(env);
+  const dropsync_stripe = Boolean(dsCfg.configured);
+  const dropsync_checkout_mode = dsCfg.checkoutMode;
   const revolut = Boolean(cleanPaymentEnvValue(env.REVOLUT_API_KEY));
   const satispay = Boolean(
     cleanPaymentEnvValue(env.SATISPAY_KEY_ID) && cleanPaymentEnvValue(env.SATISPAY_PRIVATE_KEY)
@@ -59,7 +63,15 @@ export function getPaymentCapabilities(env: PaymentEnv): PaymentCapabilities {
   if (satispay) active_providers.push('satispay');
   if (demo_mode) active_providers.push('demo');
 
-  return { stripe, revolut, satispay, demo_mode, active_providers };
+  return {
+    stripe,
+    dropsync_stripe,
+    dropsync_checkout_mode,
+    revolut,
+    satispay,
+    demo_mode,
+    active_providers,
+  };
 }
 
 function timingSafeEqualHex(a: string, b: string): boolean {

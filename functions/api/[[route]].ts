@@ -3,8 +3,8 @@ import {
   adjustBottegaWarehouseStock,
   authorizeAndLookupOrder,
   completeDemoPayment,
-  createBottegaPointRequest,
   createOrder,
+  createPointStockRequest,
   deleteAdminUser,
   deleteCalendarOverride,
   exportBottegaBatchCsv,
@@ -27,10 +27,14 @@ import {
   initiateOrderPayment,
   isValidLocationId,
   loginCustomer,
+  markBottegaOrderPaidInStore,
   markOrderPaid,
+  processDropSyncWebhookEvent,
   registerCustomer,
   sanitizeBottegaCatalogForViewer,
   sendLabConsolidatedReport,
+  listDropSyncOrdersAdmin,
+  submitBottegaBatchToDropSync,
   switchUnderThresholdOrderToPickup,
   syncBottegaFromDropSync,
   syncMenuFromPizzorto,
@@ -246,7 +250,11 @@ async function resolveCustomerSession(
   return { customerId: claims.sub, jti: claims.jti, exp: claims.exp };
 }
 
-export const onRequest = async (context: { request: Request; env: Env }): Promise<Response> => {
+export const onRequest = async (context: {
+  request: Request;
+  env: Env;
+  waitUntil?: (promise: Promise<unknown>) => void;
+}): Promise<Response> => {
   const { request, env } = context;
   const url = new URL(request.url);
   const path = url.pathname.replace(/^\/api/, '') || '/';
@@ -618,6 +626,25 @@ export const onRequest = async (context: { request: Request; env: Env }): Promis
         auth: { trustedWebhook: true },
       });
       return jsonResponse({ received: true }, 200, { isHttps });
+    }
+
+    if (path === '/webhooks/dropsync' && method === 'POST') {
+      const rawBody = await request.text();
+      if (rawBody.length > 200_000) {
+        return errorResponse('Payload webhook troppo grande.', 413, { isHttps });
+      }
+      const result = await processDropSyncWebhookEvent(db, env, {
+        rawBody,
+        signatureHeader: request.headers.get('x-dropsync-signature'),
+        eventHeader: request.headers.get('x-dropsync-event'),
+        deliveryHeader: request.headers.get('x-dropsync-delivery'),
+        clientIp,
+        scheduleBackground:
+          typeof context.waitUntil === 'function'
+            ? (promise) => context.waitUntil!(promise)
+            : undefined,
+      });
+      return jsonResponse(result.body, result.status, { isHttps });
     }
 
     // Customer Auth
@@ -1059,13 +1086,15 @@ export const onRequest = async (context: { request: Request; env: Env }): Promis
         const locQuery = url.searchParams.get('location');
         const locationId: LocationId | 'all' | undefined =
           locQuery === 'all' ? 'all' : isValidLocationId(locQuery) ? locQuery : undefined;
-        const [overview, rawCatalog, settings] = await Promise.all([
+        const canLoadFornoCatalog = actor.role === 'super_admin' || actor.role === 'manager';
+        const [overview, rawCatalog, fornoCatalog, settings] = await Promise.all([
           getBottegaAdminOverview(db, actor, { batchWeek, locationId }),
           actor.role === 'staff' ? Promise.resolve([]) : getBottegaMenuItems(db, { publicOnly: false }),
+          canLoadFornoCatalog ? getMenuItems(db, false, null, 'point_forno') : Promise.resolve([]),
           getBottegaSettings(db, env),
         ]);
         const catalog = sanitizeBottegaCatalogForViewer(rawCatalog, actor);
-        return jsonResponse({ overview, catalog, settings }, 200, { isHttps });
+        return jsonResponse({ overview, catalog, forno_catalog: fornoCatalog, settings }, 200, { isHttps });
       }
 
       if (path === '/admin/bottega/sync' && method === 'POST') {
@@ -1117,14 +1146,20 @@ export const onRequest = async (context: { request: Request; env: Env }): Promis
       }
 
       if (path === '/admin/bottega/point-requests' && method === 'POST') {
-        const body = await parseJsonBody<Parameters<typeof createBottegaPointRequest>[2]>(request);
-        const requestRow = await createBottegaPointRequest(db, actor, body);
-        return jsonResponse({ request: requestRow }, 201, { isHttps });
+        const body = await parseJsonBody<Parameters<typeof createPointStockRequest>[2]>(request);
+        const result = await createPointStockRequest(db, actor, body);
+        return jsonResponse(result, 201, { isHttps });
       }
 
       if (path === '/admin/bottega/logistics' && method === 'POST') {
         const body = await parseJsonBody<Parameters<typeof updateBottegaLogisticsStatus>[3]>(request);
         const result = await updateBottegaLogisticsStatus(db, actor, env, body);
+        return jsonResponse(result, 200, { isHttps });
+      }
+
+      if (path === '/admin/bottega/mark-paid' && method === 'POST') {
+        const body = await parseJsonBody<{ order_id?: string }>(request);
+        const result = await markBottegaOrderPaidInStore(db, actor, env, body);
         return jsonResponse(result, 200, { isHttps });
       }
 
@@ -1152,6 +1187,23 @@ export const onRequest = async (context: { request: Request; env: Env }): Promis
             'Cache-Control': 'no-store',
           },
         });
+      }
+
+      if (path === '/admin/bottega/dropsync-order' && method === 'POST') {
+        const body = await parseJsonBody<{ batch_week?: string; notes?: string }>(request, true);
+        const result = await submitBottegaBatchToDropSync(
+          db,
+          actor,
+          env,
+          body.batch_week || '',
+          { notes: body.notes }
+        );
+        return jsonResponse(result, 201, { isHttps });
+      }
+
+      if (path === '/admin/bottega/dropsync-orders' && method === 'GET') {
+        const orders = await listDropSyncOrdersAdmin(actor, env);
+        return jsonResponse({ orders }, 200, { isHttps });
       }
     }
 

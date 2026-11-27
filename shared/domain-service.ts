@@ -1,8 +1,10 @@
 import {
   BOTTEGA_CHANNEL,
   adjustBottegaWarehouseStock as _adjustBottegaWarehouseStock,
+  buildBottegaDailyEmailSection,
   createBottegaOrder,
   createBottegaPointRequest as _createBottegaPointRequest,
+  dispatchPendingBottegaOrdersToDropSync as _dispatchPendingBottegaOrdersToDropSync,
   exportBottegaBatchCsv as _exportBottegaBatchCsv,
   finalizeBottegaOrderOnPaid,
   getBottegaAdminOverview as _getBottegaAdminOverview,
@@ -10,18 +12,26 @@ import {
   getBottegaMenuItems as _getBottegaMenuItems,
   getBottegaSettings as _getBottegaSettings,
   importBottegaManualFallback as _importBottegaManualFallback,
+  listDropSyncOrdersForAdmin as _listDropSyncOrdersForAdmin,
   sanitizeBottegaCatalogForViewer,
+  submitBottegaBatchToDropSync as _submitBottegaBatchToDropSync,
   syncBottegaFromDropSync as _syncBottegaFromDropSync,
   transferBottegaWarehouseStock as _transferBottegaWarehouseStock,
   updateBottegaLogisticsStatus as _updateBottegaLogisticsStatus,
   updateBottegaProductPricing as _updateBottegaProductPricing,
   updateBottegaSettings as _updateBottegaSettings,
+  type DropSyncBatchSubmitResult,
+  type DropSyncDailyDispatchSummary,
 } from './bottega-service';
 import type { DbClient } from './db-adapter';
 import {
   calculateBottegaSellingPrice,
+  createDropSyncStripeCheckout,
   getDropSyncConfig,
+  getDropSyncOrder,
+  verifyDropSyncWebhookSignature,
   type DropSyncEnv,
+  type DropSyncOrderResponse,
 } from './dropsync-client';
 import { getGeneratedProductImage } from './generated-images';
 import {
@@ -46,11 +56,13 @@ import {
 } from './pizzorto-scraper';
 import {
   AppError,
+  claimWebhookEvent,
   hasDisallowedControlChars,
   hashSecretPbkdf2,
   isValidEmailAddress,
   isValidIsoDate,
   maskPersonName,
+  recordSecurityAudit,
   resolveSessionSecret,
   sha256Hex,
   signOrderAccessToken,
@@ -75,6 +87,7 @@ import type {
   CalendarOverrideRow,
   CatalogSourceRow,
   CustomerRow,
+  FornoPointRequestRow,
   LabDispatchLogRow,
   LabReportResponse,
   LocationId,
@@ -357,6 +370,21 @@ async function ensureMultisedeSchema(db: DbClient): Promise<void> {
     ['missing_price', 'INTEGER NOT NULL DEFAULT 0'],
     ['dropsync_updated_at', 'TEXT'],
     ['min_stock', 'INTEGER NOT NULL DEFAULT 0'],
+    ['brand', 'TEXT'],
+    ['ean_gtin', 'TEXT'],
+    ['unit_measure', 'TEXT'],
+    ['pack_quantity', 'REAL'],
+    ['format', 'TEXT'],
+    ['category_slug', 'TEXT'],
+    ['region', 'TEXT'],
+    ['is_new', 'INTEGER NOT NULL DEFAULT 0'],
+    ['short_description', 'TEXT'],
+    ['long_description', 'TEXT'],
+    ['price_net', 'REAL'],
+    ['vat_rate', 'REAL'],
+    ['images_json', 'TEXT'],
+    ['attributes_json', 'TEXT'],
+    ['is_orderable', 'INTEGER NOT NULL DEFAULT 1'],
   ]);
 
   await ensureTableColumns(db, 'orders', [
@@ -374,6 +402,11 @@ async function ensureMultisedeSchema(db: DbClient): Promise<void> {
     ['delivery_fee', 'REAL NOT NULL DEFAULT 0'],
     ['subtotal_amount', 'REAL'],
     ['batch_week', 'TEXT'],
+    ['refunded_amount_cents', 'INTEGER NOT NULL DEFAULT 0'],
+    ['refunded_at', 'TEXT'],
+    ['dropsync_order_id', 'TEXT'],
+    ['dropsync_checkout_session_id', 'TEXT'],
+    ['application_fee_cents', 'INTEGER'],
   ]);
 
   await ensureTableColumns(db, 'order_items', [
@@ -575,6 +608,18 @@ async function ensureMultisedeSchema(db: DbClient): Promise<void> {
       ('pizzorto_cesate', 'pizzorto', 'Pizz''Orto Cesate (pizzorto.it/cesate/menu)', 'Menu forno ufficiale di Cesate', 'https://www.pizzorto.it/cesate/menu', 1, 0, 1, 0, 0, 0, NULL, '2026-01-01T00:00:00.000Z'),
       ('pizzorto_arese', 'pizzorto', 'Pizz''Orto Arese (pizzorto.it/arese/menu)', 'Menu forno ufficiale di Arese', 'https://www.pizzorto.it/arese/menu', 1, 0, 0, 0, 1, 0, NULL, '2026-01-01T00:00:00.000Z'),
       ('pizzorto_garbagnate', 'pizzorto', 'Pizz''Orto Garbagnate (pizzorto.it/garbagnate/menu)', 'Menu forno ufficiale di Garbagnate', 'https://www.pizzorto.it/garbagnate/menu', 1, 0, 0, 1, 0, 0, NULL, '2026-01-01T00:00:00.000Z');
+    CREATE TABLE IF NOT EXISTS ds_categories (
+      id TEXT PRIMARY KEY,
+      slug TEXT NOT NULL,
+      name TEXT NOT NULL,
+      parent_id TEXT,
+      full_path TEXT,
+      sort_order INTEGER NOT NULL DEFAULT 0,
+      is_active INTEGER NOT NULL DEFAULT 1,
+      products_count INTEGER NOT NULL DEFAULT 0,
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_ds_categories_slug ON ds_categories(slug);
     CREATE INDEX IF NOT EXISTS idx_orders_location_pickup ON orders(location_id, pickup_date, status);
     CREATE INDEX IF NOT EXISTS idx_menu_items_canonical_slug ON menu_items(canonical_slug);
     CREATE INDEX IF NOT EXISTS idx_menu_items_channel ON menu_items(channel, is_active);
@@ -705,19 +750,26 @@ async function migrateAdminPinsToPbkdf2(db: DbClient): Promise<void> {
 
 async function runEnsureSeeded(db: DbClient): Promise<void> {
   try {
-    const [fase2Check, hardeningCheck, fase3Check, fase3V2Check, rbacV1Check] = await Promise.all([
-      db.first<{ value: string }>('SELECT value FROM settings WHERE key = ?', ['seeded_fase2_v1']),
-      db.first<{ value: string }>('SELECT value FROM settings WHERE key = ?', ['seeded_hardening_v1']),
-      db.first<{ value: string }>('SELECT value FROM settings WHERE key = ?', ['seeded_fase3_v1']),
-      db.first<{ value: string }>('SELECT value FROM settings WHERE key = ?', ['seeded_fase3_v2']),
-      db.first<{ value: string }>('SELECT value FROM settings WHERE key = ?', ['seeded_rbac_v1']),
-    ]);
+    const [fase2Check, hardeningCheck, fase3Check, fase3V2Check, rbacV1Check, dropsyncV2Check] =
+      await Promise.all([
+        db.first<{ value: string }>('SELECT value FROM settings WHERE key = ?', ['seeded_fase2_v1']),
+        db.first<{ value: string }>('SELECT value FROM settings WHERE key = ?', [
+          'seeded_hardening_v1',
+        ]),
+        db.first<{ value: string }>('SELECT value FROM settings WHERE key = ?', ['seeded_fase3_v1']),
+        db.first<{ value: string }>('SELECT value FROM settings WHERE key = ?', ['seeded_fase3_v2']),
+        db.first<{ value: string }>('SELECT value FROM settings WHERE key = ?', ['seeded_rbac_v1']),
+        db.first<{ value: string }>('SELECT value FROM settings WHERE key = ?', [
+          'seeded_dropsync_v2',
+        ]),
+      ]);
     if (
       fase2Check?.value === 'true' &&
       hardeningCheck?.value === 'true' &&
       fase3Check?.value === 'true' &&
       fase3V2Check?.value === 'true' &&
-      rbacV1Check?.value === 'true'
+      rbacV1Check?.value === 'true' &&
+      dropsyncV2Check?.value === 'true'
     ) {
       initializedInMemory = true;
       return;
@@ -997,7 +1049,7 @@ async function runEnsureSeeded(db: DbClient): Promise<void> {
   }
 
   const existingMasterCount = await db.first<{ cnt: number }>(
-    "SELECT COUNT(*) as cnt FROM menu_items WHERE source != 'local'"
+    "SELECT COUNT(*) as cnt FROM menu_items WHERE source != 'local' AND COALESCE(channel, 'point_forno') = 'point_forno'"
   );
   if ((existingMasterCount?.cnt ?? 0) === 0) {
     try {
@@ -1075,7 +1127,7 @@ async function runEnsureSeeded(db: DbClient): Promise<void> {
   }
 
   await db.run(
-    `INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES (?, ?, ?), (?, ?, ?), (?, ?, ?), (?, ?, ?), (?, ?, ?)`,
+    `INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES (?, ?, ?), (?, ?, ?), (?, ?, ?), (?, ?, ?), (?, ?, ?), (?, ?, ?)`,
     [
       'seeded_fase2_v1',
       'true',
@@ -1092,6 +1144,9 @@ async function runEnsureSeeded(db: DbClient): Promise<void> {
       'seeded_rbac_v1',
       'true',
       now,
+      'seeded_dropsync_v2',
+      'true',
+      now,
     ]
   );
 
@@ -1100,7 +1155,9 @@ async function runEnsureSeeded(db: DbClient): Promise<void> {
 
 async function migrateExistingCatalogToMaster(db: DbClient): Promise<void> {
   const now = nowIso();
-  const rows = await db.all<MenuItem>('SELECT * FROM menu_items ORDER BY created_at ASC');
+  const rows = await db.all<MenuItem>(
+    "SELECT * FROM menu_items WHERE COALESCE(channel, 'point_forno') = 'point_forno' ORDER BY created_at ASC"
+  );
   if (rows.length === 0) return;
 
   const locMenuInserts: Array<{
@@ -1333,13 +1390,14 @@ export async function getLocationById(db: DbClient, locationId: LocationId): Pro
 
 export async function getPublicSettings(
   db: DbClient,
-  paymentEnv?: PaymentEnv,
+  paymentEnv?: PaymentEnv & DropSyncEnv,
   dropSyncEnv?: DropSyncEnv
 ): Promise<PublicSettings> {
   await ensureSeeded(db);
+  const effectiveDsEnv = dropSyncEnv || paymentEnv;
   const [rows, bottega] = await Promise.all([
     db.all<{ key: string; value: string }>('SELECT key, value FROM settings'),
-    _getBottegaSettings(db, dropSyncEnv),
+    _getBottegaSettings(db, effectiveDsEnv),
   ]);
   const map = new Map(rows.map((r) => [r.key, r.value]));
   return {
@@ -1841,7 +1899,7 @@ export async function syncMenuFromPizzorto(
   }
 
   const existingMasterRows = await db.all<MenuItem>(
-    "SELECT * FROM menu_items WHERE source != 'local' AND owner_location_id IS NULL"
+    "SELECT * FROM menu_items WHERE source != 'local' AND owner_location_id IS NULL AND COALESCE(channel, 'point_forno') = 'point_forno'"
   );
   const existingBySlug = new Map<string, MenuItem>();
   for (const row of existingMasterRows) {
@@ -2415,13 +2473,13 @@ export async function getAllLocationsAvailability(
 }
 
 export function isWorkableOrderRow(ord: Pick<OrderRow, 'status' | 'payment_required' | 'payment_status'>): boolean {
-  if (ord.status === 'cancelled') return false;
-  if (ord.payment_status === 'paid') return true;
+  if (ord.status === 'cancelled' || ord.payment_status === 'refunded') return false;
+  if (ord.payment_status === 'paid' || ord.payment_status === 'partially_refunded') return true;
   return Number(ord.payment_required ?? 0) === 0 && ord.payment_status === 'pay_on_pickup';
 }
 
 const WORKABLE_ORDER_SQL_COND =
-  "o.status != 'cancelled' AND (o.payment_status = 'paid' OR (COALESCE(o.payment_required, 0) = 0 AND o.payment_status = 'pay_on_pickup'))";
+  "o.status != 'cancelled' AND o.payment_status != 'refunded' AND (o.payment_status IN ('paid', 'partially_refunded') OR (COALESCE(o.payment_required, 0) = 0 AND o.payment_status = 'pay_on_pickup'))";
 
 async function recordNotificationDelivery(
   db: DbClient,
@@ -2859,6 +2917,12 @@ export async function createOrder(
   const marketingOptIn = input.marketing_opt_in ? 1 : 0;
 
   if (detectedChannel === BOTTEGA_CHANNEL) {
+    if (!email) {
+      throw new AppError(
+        'Inserisci un indirizzo email valido (obbligatorio per pagamento online e ricevuta Bottega Tipica).',
+        400
+      );
+    }
     const [locations, customerId] = await Promise.all([
       getLocations(db),
       resolveOrCreateCustomerForOrder(db, {
@@ -3145,7 +3209,7 @@ export async function createOrder(
 
 export async function initiateOrderPayment(
   db: DbClient,
-  paymentEnv: PaymentEnv,
+  paymentEnv: PaymentEnv & DropSyncEnv,
   input: {
     order_code: string;
     provider: PaymentProvider;
@@ -3170,11 +3234,29 @@ export async function initiateOrderPayment(
   if (order.status === 'cancelled') {
     throw new AppError('Ordine annullato: non è più pagabile.', 400);
   }
-  if (order.payment_status === 'paid') {
+  if (
+    order.payment_status === 'paid' ||
+    order.payment_status === 'partially_refunded' ||
+    order.payment_status === 'refunded'
+  ) {
     throw new AppError('Questo ordine risulta già pagato online.', 400);
   }
 
+  const dsCfg = getDropSyncConfig(paymentEnv);
+  const useDropSyncStripe =
+    order.channel === BOTTEGA_CHANNEL &&
+    (input.provider === 'dropsync_stripe' ||
+      (input.provider === 'stripe' &&
+        !cleanPaymentEnvValue(paymentEnv.STRIPE_SECRET_KEY) &&
+        dsCfg.configured));
+  const targetProvider: PaymentProvider = useDropSyncStripe ? 'dropsync_stripe' : input.provider;
+
   const expectedCents = Math.round(Number(order.total_amount) * 100);
+  const subtotalCents =
+    order.subtotal_amount !== null && order.subtotal_amount !== undefined
+      ? Math.round(Number(order.subtotal_amount) * 100)
+      : expectedCents;
+
   const existingTxs = await db.all<PaymentTransactionRow>(
     'SELECT * FROM payment_transactions WHERE order_id = ? ORDER BY created_at DESC',
     [order.id]
@@ -3182,8 +3264,11 @@ export async function initiateOrderPayment(
 
   const nowMs = Date.now();
   const reusableTx = existingTxs.find((tx) => {
-    if (tx.provider !== input.provider || tx.status !== 'created' || !tx.checkout_url) return false;
-    if (tx.amount_cents !== expectedCents) return false;
+    if (tx.provider !== targetProvider || tx.status !== 'created' || !tx.checkout_url) return false;
+    const validAmount =
+      tx.amount_cents === expectedCents ||
+      (useDropSyncStripe && tx.amount_cents === subtotalCents);
+    if (!validAmount) return false;
     const ageMs = nowMs - Date.parse(tx.created_at);
     return Number.isFinite(ageMs) && ageMs >= 0 && ageMs < 10 * 60 * 1000;
   });
@@ -3220,6 +3305,169 @@ export async function initiateOrderPayment(
 
   const secret = await resolveSecretForOrders(db, input.auth?.sessionSecret);
   const orderToken = await signOrderAccessToken(secret, order.id, order.order_code);
+  const now = nowIso();
+
+  if (useDropSyncStripe) {
+    if (!dsCfg.configured) {
+      throw new AppError(
+        'DropSync API non configurato sul server per il checkout Bottega.',
+        400
+      );
+    }
+    if (!order.customer_email || !isValidEmailAddress(order.customer_email)) {
+      throw new AppError(
+        'Indirizzo email cliente obbligatorio per avviare il pagamento Stripe Connect.',
+        400
+      );
+    }
+
+    const itemIds = Array.from(new Set((order.items || []).map((i) => i.menu_item_id)));
+    if (itemIds.length === 0) {
+      throw new AppError('Ordine privo di articoli per il checkout.', 400);
+    }
+    const ph = itemIds.map(() => '?').join(', ');
+    const [menuRows, variantRows] = await Promise.all([
+      db.all<{
+        id: string;
+        supplier_sku: string | null;
+        external_id: string | null;
+        supplier_price: number | null;
+      }>(
+        `SELECT id, supplier_sku, external_id, supplier_price FROM menu_items WHERE id IN (${ph})`,
+        itemIds
+      ),
+      db.all<{
+        menu_item_id: string;
+        external_variant_id: string;
+        sku: string | null;
+        supplier_price: number | null;
+      }>(
+        `SELECT menu_item_id, external_variant_id, sku, supplier_price FROM ds_variants WHERE menu_item_id IN (${ph})`,
+        itemIds
+      ),
+    ]);
+
+    const menuById = new Map(menuRows.map((m) => [m.id, m]));
+    const variantByKey = new Map(
+      variantRows.map((v) => [`${v.menu_item_id}::${v.external_variant_id}`, v])
+    );
+
+    const itemsBySku = new Map<
+      string,
+      { sku: string; quantity: number; prezzo_pubblico: number }
+    >();
+    for (const item of order.items || []) {
+      const mRow = menuById.get(item.menu_item_id);
+      const vRow = item.variant_id
+        ? variantByKey.get(`${item.menu_item_id}::${item.variant_id}`)
+        : undefined;
+      const resolvedSku = (
+        vRow?.sku ||
+        mRow?.supplier_sku ||
+        mRow?.external_id ||
+        ''
+      ).trim();
+      if (!resolvedSku) {
+        throw new AppError(
+          `L'articolo "${item.item_name}" non ha uno SKU DropSync associato per il checkout online.`,
+          400
+        );
+      }
+      const b2bCost = vRow?.supplier_price ?? mRow?.supplier_price ?? null;
+      if (b2bCost !== null && b2bCost !== undefined && Number(item.unit_price) < Number(b2bCost)) {
+        throw new AppError(
+          `Il prezzo di "${item.item_name}" risulta inferiore al costo fornitore: contatta il punto vendita.`,
+          400
+        );
+      }
+      const existingLine = itemsBySku.get(resolvedSku);
+      if (existingLine) {
+        existingLine.quantity += Number(item.quantity);
+      } else {
+        itemsBySku.set(resolvedSku, {
+          sku: resolvedSku,
+          quantity: Number(item.quantity),
+          prezzo_pubblico: roundCents(Number(item.unit_price)),
+        });
+      }
+    }
+
+    const baseOrigin = (
+      input.origin ||
+      cleanPaymentEnvValue(paymentEnv.APP_URL) ||
+      'https://pizzortocesate.phoenixonline.it'
+    ).replace(/\/+$/, '');
+    const deliveryWarehouseCode =
+      order.fulfillment_method === 'home_delivery'
+        ? 'HUB-GARBAGNATE'
+        : `POINT-${order.location_id.toUpperCase()}`;
+
+    const dsCheckout = await createDropSyncStripeCheckout(paymentEnv, {
+      external_order_ref: order.order_code,
+      mode: dsCfg.checkoutMode,
+      customer: {
+        name: order.customer_name,
+        email: order.customer_email,
+      },
+      delivery_warehouse_code: deliveryWarehouseCode,
+      delivery_address: order.delivery_address || undefined,
+      success_url: `${baseOrigin}/checkout/success?ref=${encodeURIComponent(order.order_code)}`,
+      cancel_url: `${baseOrigin}/checkout/cancel?ref=${encodeURIComponent(order.order_code)}`,
+      items: Array.from(itemsBySku.values()),
+    });
+
+    const txId = `ptx_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    await db.run(
+      `INSERT OR IGNORE INTO payment_transactions
+        (id, order_id, provider, provider_session_id, provider_payment_intent, amount_cents, currency, status, checkout_url, last_event_id, metadata_json, created_at, updated_at)
+       VALUES (?, ?, 'dropsync_stripe', ?, NULL, ?, 'EUR', 'created', ?, NULL, ?, ?, ?)`,
+      [
+        txId,
+        order.id,
+        dsCheckout.checkout_session_id,
+        dsCheckout.amount_total_cents,
+        dsCheckout.checkout_url,
+        JSON.stringify({
+          order_code: order.order_code,
+          location_id: order.location_id,
+          dropsync_order_id: dsCheckout.order_id,
+          application_fee_cents: dsCheckout.application_fee_cents,
+          mode: dsCfg.checkoutMode,
+        }),
+        now,
+        now,
+      ]
+    );
+
+    await db.run(
+      `UPDATE orders
+       SET payment_status = 'awaiting_payment',
+           payment_provider = 'dropsync_stripe',
+           payment_checkout_url = ?,
+           dropsync_order_id = ?,
+           dropsync_checkout_session_id = ?,
+           application_fee_cents = ?,
+           updated_at = ?
+       WHERE id = ? AND payment_status NOT IN ('paid', 'partially_refunded', 'refunded')`,
+      [
+        dsCheckout.checkout_url,
+        dsCheckout.order_id,
+        dsCheckout.checkout_session_id,
+        dsCheckout.application_fee_cents,
+        now,
+        order.id,
+      ]
+    );
+
+    const updated = (await lookupOrderByCode(db, order.order_code)) || order;
+    return {
+      order: await attachOrderToken(db, updated, secret),
+      provider: 'dropsync_stripe',
+      session_id: dsCheckout.checkout_session_id,
+      checkout_url: dsCheckout.checkout_url,
+    };
+  }
+
   const session = await createCheckoutForOrder(
     paymentEnv,
     order,
@@ -3227,7 +3475,6 @@ export async function initiateOrderPayment(
     input.origin,
     orderToken
   );
-  const now = nowIso();
   const txId = `ptx_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
 
   await db.run(
@@ -3270,12 +3517,14 @@ export async function markOrderPaid(
   input: {
     orderId?: string;
     orderCode?: string;
+    dropsyncOrderId?: string | null;
     provider: PaymentProvider;
     sessionId: string;
     paymentIntent?: string | null;
     amountCents?: number;
     currency?: string;
     eventId?: string | null;
+    applicationFeeCents?: number | null;
   }
 ): Promise<OrderRow> {
   await ensureSeeded(db);
@@ -3283,24 +3532,19 @@ export async function markOrderPaid(
   let rawOrder: OrderRow | null = null;
   if (input.orderId) {
     rawOrder = await db.first<OrderRow>('SELECT * FROM orders WHERE id = ?', [input.orderId]);
-  } else if (input.orderCode) {
+  }
+  if (!rawOrder && input.orderCode) {
     rawOrder = await db.first<OrderRow>('SELECT * FROM orders WHERE UPPER(order_code) = ?', [
       input.orderCode.trim().toUpperCase(),
     ]);
   }
+  if (!rawOrder && input.dropsyncOrderId) {
+    rawOrder = await db.first<OrderRow>('SELECT * FROM orders WHERE dropsync_order_id = ?', [
+      input.dropsyncOrderId.trim(),
+    ]);
+  }
   if (!rawOrder) {
     throw new AppError('Ordine associato al pagamento non trovato.', 404);
-  }
-
-  const expectedCents = Math.round(Number(rawOrder.total_amount) * 100);
-  if (input.currency && input.currency.toUpperCase() !== 'EUR') {
-    throw new AppError(`Valuta non valida (${input.currency}): atteso EUR.`, 400);
-  }
-  if (typeof input.amountCents === 'number' && input.amountCents > 0 && input.amountCents !== expectedCents) {
-    throw new AppError(
-      `Importo pagamento (${input.amountCents}c) non corrispondente al totale ordine (${expectedCents}c).`,
-      400
-    );
   }
 
   const now = nowIso();
@@ -3308,6 +3552,28 @@ export async function markOrderPaid(
     'SELECT * FROM payment_transactions WHERE provider = ? AND provider_session_id = ?',
     [input.provider, input.sessionId]
   );
+
+  const expectedCents = Math.round(Number(rawOrder.total_amount) * 100);
+  const subtotalCents =
+    rawOrder.subtotal_amount !== null && rawOrder.subtotal_amount !== undefined
+      ? Math.round(Number(rawOrder.subtotal_amount) * 100)
+      : expectedCents;
+  if (input.currency && input.currency.toUpperCase() !== 'EUR') {
+    throw new AppError(`Valuta non valida (${input.currency}): atteso EUR.`, 400);
+  }
+  if (typeof input.amountCents === 'number' && input.amountCents > 0) {
+    const validAmount =
+      input.amountCents === expectedCents ||
+      (input.provider === 'dropsync_stripe' &&
+        (input.amountCents === subtotalCents ||
+          (existingTx && input.amountCents === existingTx.amount_cents)));
+    if (!validAmount) {
+      throw new AppError(
+        `Importo pagamento (${input.amountCents}c) non corrispondente al totale ordine (${expectedCents}c).`,
+        400
+      );
+    }
+  }
 
   if (existingTx) {
     await db.run(
@@ -3328,16 +3594,23 @@ export async function markOrderPaid(
         input.provider,
         input.sessionId,
         input.paymentIntent || null,
-        expectedCents,
+        input.amountCents && input.amountCents > 0 ? input.amountCents : expectedCents,
         input.eventId || null,
-        JSON.stringify({ order_code: rawOrder.order_code }),
+        JSON.stringify({
+          order_code: rawOrder.order_code,
+          dropsync_order_id: input.dropsyncOrderId || null,
+        }),
         now,
         now,
       ]
     );
   }
 
-  if (rawOrder.payment_status !== 'paid') {
+  if (
+    rawOrder.payment_status !== 'paid' &&
+    rawOrder.payment_status !== 'partially_refunded' &&
+    rawOrder.payment_status !== 'refunded'
+  ) {
     let logs: OrderNotificationEntry[] = [];
     try {
       logs = JSON.parse(rawOrder.notification_log || '[]') as OrderNotificationEntry[];
@@ -3361,10 +3634,21 @@ export async function markOrderPaid(
            payment_reference = ?,
            payment_checkout_url = NULL,
            paid_at = ?,
+           dropsync_order_id = COALESCE(?, dropsync_order_id),
+           application_fee_cents = COALESCE(?, application_fee_cents),
            notification_log = ?,
            updated_at = ?
-       WHERE id = ? AND payment_status != 'paid'`,
-      [input.provider, paymentRef, now, JSON.stringify(logs), now, rawOrder.id]
+       WHERE id = ? AND payment_status NOT IN ('paid', 'partially_refunded', 'refunded')`,
+      [
+        input.provider,
+        paymentRef,
+        now,
+        input.dropsyncOrderId || null,
+        input.applicationFeeCents ?? null,
+        JSON.stringify(logs),
+        now,
+        rawOrder.id,
+      ]
     );
 
     if (rawOrder.channel === BOTTEGA_CHANNEL) {
@@ -3409,9 +3693,144 @@ export async function markOrderPaid(
   return finalOrder;
 }
 
+export async function markOrderRefunded(
+  db: DbClient,
+  input: {
+    orderId?: string;
+    orderCode?: string;
+    dropsyncOrderId?: string | null;
+    paymentStatus?: string | null;
+    refundedAmountCents?: number | null;
+    eventId?: string | null;
+  }
+): Promise<OrderRow | null> {
+  await ensureSeeded(db);
+
+  let rawOrder: OrderRow | null = null;
+  if (input.orderId) {
+    rawOrder = await db.first<OrderRow>('SELECT * FROM orders WHERE id = ?', [input.orderId]);
+  }
+  if (!rawOrder && input.orderCode) {
+    rawOrder = await db.first<OrderRow>('SELECT * FROM orders WHERE UPPER(order_code) = ?', [
+      input.orderCode.trim().toUpperCase(),
+    ]);
+  }
+  if (!rawOrder && input.dropsyncOrderId) {
+    rawOrder = await db.first<OrderRow>('SELECT * FROM orders WHERE dropsync_order_id = ?', [
+      input.dropsyncOrderId.trim(),
+    ]);
+  }
+  if (!rawOrder) {
+    return null;
+  }
+
+  const nextPaymentStatus: PaymentStatus =
+    input.paymentStatus === 'partially_refunded' ? 'partially_refunded' : 'refunded';
+  const refundedCents = Math.max(
+    Number(rawOrder.refunded_amount_cents ?? 0),
+    Math.max(0, Math.round(Number(input.refundedAmountCents ?? 0)))
+  );
+  const now = nowIso();
+
+  let logs: OrderNotificationEntry[] = [];
+  try {
+    logs = JSON.parse(rawOrder.notification_log || '[]') as OrderNotificationEntry[];
+  } catch {
+    logs = [];
+  }
+  const euroStr = (refundedCents / 100).toFixed(2);
+  logs.push({
+    at: now,
+    channel: 'none',
+    recipient: rawOrder.customer_email || rawOrder.customer_phone,
+    message:
+      nextPaymentStatus === 'partially_refunded'
+        ? `Rimborso parziale registrato (${euroStr} €) tramite DropSync.`
+        : `Rimborso totale registrato (${euroStr} €) tramite DropSync.`,
+    status: 'sent',
+    provider: 'dropsync_stripe',
+  });
+
+  await db.run(
+    `UPDATE orders
+     SET payment_status = ?,
+         refunded_amount_cents = ?,
+         refunded_at = ?,
+         dropsync_order_id = COALESCE(?, dropsync_order_id),
+         notification_log = ?,
+         updated_at = ?
+     WHERE id = ?`,
+    [
+      nextPaymentStatus,
+      refundedCents,
+      now,
+      input.dropsyncOrderId || null,
+      JSON.stringify(logs),
+      now,
+      rawOrder.id,
+    ]
+  );
+
+  if (nextPaymentStatus === 'refunded') {
+    await db.run(
+      `UPDATE payment_transactions
+       SET status = 'refunded', last_event_id = COALESCE(?, last_event_id), updated_at = ?
+       WHERE order_id = ? AND status = 'paid'`,
+      [input.eventId || null, now, rawOrder.id]
+    );
+
+    if (rawOrder.channel === BOTTEGA_CHANNEL) {
+      const existingRelease = await db.first<{ id: string }>(
+        `SELECT id FROM ds_stock_movements WHERE reference_id = ? AND movement_type = 'release_refund' LIMIT 1`,
+        [rawOrder.order_code]
+      );
+      if (!existingRelease) {
+        const reservedMoves = await db.all<{
+          warehouse_id: string;
+          menu_item_id: string;
+          variant_id: string;
+          quantity_delta: number;
+        }>(
+          `SELECT warehouse_id, menu_item_id, variant_id, quantity_delta
+           FROM ds_stock_movements
+           WHERE reference_id = ? AND movement_type = 'reserve_local'`,
+          [rawOrder.order_code]
+        );
+        for (const mv of reservedMoves) {
+          const releaseQty = Math.abs(Number(mv.quantity_delta || 0));
+          if (releaseQty <= 0) continue;
+          await db.run(
+            `UPDATE ds_warehouse_stock
+             SET reserved_quantity = MAX(0, reserved_quantity - ?), updated_at = ?
+             WHERE warehouse_id = ? AND menu_item_id = ? AND variant_id = ?`,
+            [releaseQty, now, mv.warehouse_id, mv.menu_item_id, mv.variant_id || '']
+          );
+          await db.run(
+            `INSERT INTO ds_stock_movements
+              (id, warehouse_id, menu_item_id, variant_id, movement_type, quantity_delta, batch_week, reference_id, actor_id, note, created_at)
+             VALUES (?, ?, ?, ?, 'release_refund', ?, NULL, ?, 'dropsync_webhook', ?, ?)`,
+            [
+              `mv_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+              mv.warehouse_id,
+              mv.menu_item_id,
+              mv.variant_id || '',
+              releaseQty,
+              rawOrder.order_code,
+              `Sblocco riserva per rimborso totale ${rawOrder.order_code}`,
+              now,
+            ]
+          );
+        }
+      }
+    }
+  }
+
+  return lookupOrderByCode(db, rawOrder.order_code);
+}
+
 export async function verifyOrderPayment(
   db: DbClient,
-  paymentEnv: PaymentEnv,
+  paymentEnv: PaymentEnv & DropSyncEnv,
   notifEnv: NotificationEnv | undefined,
   input: {
     order_code: string;
@@ -3424,17 +3843,92 @@ export async function verifyOrderPayment(
   const order = await lookupOrderByCode(db, input.order_code);
   if (!order) throw new AppError('Ordine non trovato.', 404);
 
+  const isDropSyncBottega =
+    order.channel === BOTTEGA_CHANNEL &&
+    (input.provider === 'dropsync_stripe' ||
+      order.payment_provider === 'dropsync_stripe' ||
+      Boolean(order.dropsync_order_id));
+
   const authorized = await isOrderAuthorized(db, order, input.auth);
-  if (!authorized) {
+  if (!authorized && !isDropSyncBottega) {
     throw new AppError('Autorizzazione ordine richiesta per verificare il pagamento.', 403);
   }
 
+  const returnOrder = async (ord: OrderRow): Promise<OrderRow> =>
+    authorized
+      ? attachOrderToken(db, ord, input.auth?.sessionSecret)
+      : maskOrderRow(ord);
+
   if (order.payment_status === 'paid') {
     return {
-      order: await attachOrderToken(db, order, input.auth?.sessionSecret),
+      order: await returnOrder(order),
       verified: true,
       already_paid: true,
       status: 'paid',
+    };
+  }
+
+  if (isDropSyncBottega) {
+    const dsCfg = getDropSyncConfig(paymentEnv);
+    if (dsCfg.configured) {
+      const dsRef = order.order_code || order.dropsync_order_id || '';
+      const dsOrder = await getDropSyncOrder(paymentEnv, dsRef);
+      const dsPayStatus = (dsOrder.payment_status || '').toLowerCase();
+      if (dsPayStatus === 'paid') {
+        const paidOrder = await markOrderPaid(db, notifEnv, {
+          orderId: order.id,
+          orderCode: order.order_code,
+          dropsyncOrderId: dsOrder.order_id || dsOrder.id || null,
+          provider: 'dropsync_stripe',
+          sessionId:
+            dsOrder.checkout_session_id ||
+            order.dropsync_checkout_session_id ||
+            dsOrder.order_id ||
+            dsOrder.id ||
+            order.order_code,
+          amountCents:
+            dsOrder.amount_total_cents ?? dsOrder.amounts?.total_cents ?? undefined,
+          currency: 'EUR',
+          applicationFeeCents: dsOrder.application_fee_cents ?? null,
+        });
+        return {
+          order: await returnOrder(paidOrder),
+          verified: true,
+          already_paid: false,
+          status: 'paid',
+        };
+      }
+      if (dsPayStatus === 'refunded' || dsPayStatus === 'partially_refunded') {
+        const refundedOrder =
+          (await markOrderRefunded(db, {
+            orderId: order.id,
+            orderCode: order.order_code,
+            dropsyncOrderId: dsOrder.order_id || dsOrder.id || null,
+            paymentStatus: dsPayStatus,
+            refundedAmountCents:
+              dsOrder.amounts?.refunded_amount_cents ??
+              dsOrder.refunded_amount_cents ??
+              0,
+          })) || order;
+        return {
+          order: await returnOrder(refundedOrder),
+          verified: false,
+          already_paid: false,
+          status: refundedOrder.payment_status,
+        };
+      }
+      return {
+        order: await returnOrder(order),
+        verified: false,
+        already_paid: false,
+        status: dsOrder.payment_status || order.payment_status,
+      };
+    }
+    return {
+      order: await returnOrder(order),
+      verified: false,
+      already_paid: false,
+      status: order.payment_status,
     };
   }
 
@@ -3456,7 +3950,7 @@ export async function verifyOrderPayment(
   const sessionId = input.session_id || tx?.provider_session_id;
   if (!provider || !sessionId) {
     return {
-      order: await attachOrderToken(db, order, input.auth?.sessionSecret),
+      order: await returnOrder(order),
       verified: false,
       already_paid: false,
       status: order.payment_status,
@@ -3465,7 +3959,7 @@ export async function verifyOrderPayment(
 
   if (provider === 'demo') {
     return {
-      order: await attachOrderToken(db, order, input.auth?.sessionSecret),
+      order: await returnOrder(order),
       verified: false,
       already_paid: false,
       status: tx?.status || 'created',
@@ -3483,7 +3977,7 @@ export async function verifyOrderPayment(
       currency: verifiedRes.currency,
     });
     return {
-      order: await attachOrderToken(db, paidOrder, input.auth?.sessionSecret),
+      order: await returnOrder(paidOrder),
       verified: true,
       already_paid: false,
       status: 'paid',
@@ -3498,10 +3992,160 @@ export async function verifyOrderPayment(
   }
 
   return {
-    order: await attachOrderToken(db, order, input.auth?.sessionSecret),
+    order: await returnOrder(order),
     verified: false,
     already_paid: false,
     status: verifiedRes.status,
+  };
+}
+
+export async function processDropSyncWebhookEvent(
+  db: DbClient,
+  env: PaymentEnv & NotificationEnv & DropSyncEnv,
+  params: {
+    rawBody: string;
+    signatureHeader: string | null | undefined;
+    eventHeader?: string | null;
+    deliveryHeader?: string | null;
+    clientIp?: string;
+    scheduleBackground?: (promise: Promise<unknown>) => void;
+  }
+): Promise<{ status: number; body: Record<string, unknown> }> {
+  await ensureSeeded(db);
+  const dsCfg = getDropSyncConfig(env);
+  if (!dsCfg.webhookSecret) {
+    return {
+      status: 503,
+      body: { error: 'Webhook DropSync non configurato sul server.' },
+    };
+  }
+  const valid = await verifyDropSyncWebhookSignature(
+    params.rawBody,
+    params.signatureHeader,
+    dsCfg.webhookSecret
+  );
+  if (!valid) {
+    await recordSecurityAudit(
+      db,
+      'webhook_invalid_sig',
+      { provider: 'dropsync' },
+      null,
+      params.clientIp
+    );
+    return {
+      status: 401,
+      body: { error: 'Firma webhook DropSync non valida.' },
+    };
+  }
+
+  let payload: {
+    id?: string;
+    event?: string;
+    supplier_id?: string;
+    data?: {
+      id?: string;
+      order_id?: string;
+      external_order_ref?: string;
+      checkout_session_id?: string;
+      payment_intent?: string;
+      payment_status?: string;
+      amount_total_cents?: number;
+      application_fee_cents?: number;
+      refunded_amount_cents?: number;
+      amounts?: {
+        total_cents?: number;
+        refunded_amount_cents?: number;
+      };
+    };
+  };
+  try {
+    payload = JSON.parse(params.rawBody || '{}');
+  } catch {
+    return {
+      status: 400,
+      body: { error: 'Payload webhook JSON non valido.' },
+    };
+  }
+
+  const eventName =
+    (params.eventHeader || '').trim() || (payload.event || '').trim() || 'unknown';
+  const deliveryId =
+    (params.deliveryHeader || '').trim() || (payload.id || '').trim() || '';
+
+  if (deliveryId) {
+    const claimed = await claimWebhookEvent(db, 'dropsync', deliveryId, eventName);
+    if (!claimed) {
+      return {
+        status: 200,
+        body: { received: true, deduplicated: true, event: eventName },
+      };
+    }
+  }
+
+  const syncEvents = new Set([
+    'product.created',
+    'product.price_changed',
+    'product.availability_changed',
+    'catalog.synced',
+  ]);
+  if (syncEvents.has(eventName) && dsCfg.configured) {
+    const syncJob = _syncBottegaFromDropSync(db, env, {
+      triggerType: 'cron',
+      fullReconcile: false,
+    }).catch((syncErr) => console.error('[DropSync Webhook Sync Error]', syncErr));
+    if (params.scheduleBackground) {
+      params.scheduleBackground(syncJob);
+    } else {
+      void syncJob;
+    }
+  } else if (eventName === 'order.paid') {
+    const data = payload.data || {};
+    const externalRef = (data.external_order_ref || '').trim();
+    const dsOrderId = (data.order_id || data.id || '').trim();
+    if (externalRef || dsOrderId) {
+      try {
+        await markOrderPaid(db, env, {
+          orderCode: externalRef || undefined,
+          dropsyncOrderId: dsOrderId || undefined,
+          provider: 'dropsync_stripe',
+          sessionId:
+            (data.checkout_session_id || '').trim() ||
+            dsOrderId ||
+            externalRef,
+          paymentIntent: data.payment_intent || null,
+          amountCents:
+            data.amounts?.total_cents ?? data.amount_total_cents ?? undefined,
+          currency: 'EUR',
+          eventId: deliveryId || null,
+          applicationFeeCents: data.application_fee_cents ?? null,
+        });
+      } catch (err) {
+        if (err instanceof AppError && err.status === 404) {
+          console.warn('[DropSync Webhook order.paid] Ordine locale non trovato:', externalRef || dsOrderId);
+        } else {
+          throw err;
+        }
+      }
+    }
+  } else if (eventName === 'order.refunded') {
+    const data = payload.data || {};
+    const externalRef = (data.external_order_ref || '').trim();
+    const dsOrderId = (data.order_id || data.id || '').trim();
+    if (externalRef || dsOrderId) {
+      await markOrderRefunded(db, {
+        orderCode: externalRef || undefined,
+        dropsyncOrderId: dsOrderId || undefined,
+        paymentStatus: data.payment_status || 'refunded',
+        refundedAmountCents:
+          data.amounts?.refunded_amount_cents ?? data.refunded_amount_cents ?? 0,
+        eventId: deliveryId || null,
+      });
+    }
+  }
+
+  return {
+    status: 200,
+    body: { received: true, event: eventName },
   };
 }
 
@@ -4391,6 +5035,7 @@ export async function sendLabConsolidatedReport(
     dispatchType: 'auto_19' | 'manual';
     overrideRecipient?: string;
     actor?: AdminSessionUser;
+    dropSyncSummary?: DropSyncDailyDispatchSummary;
   }
 ): Promise<{
   skipped_already_sent: boolean;
@@ -4440,18 +5085,23 @@ export async function sendLabConsolidatedReport(
     role: 'lab',
     location_id: null,
   };
+  const locations = await getLocations(db);
   const report = await getLabReport(db, targetDate, labActor, 'all');
+  const bottegaDigest = await buildBottegaDailyEmailSection(
+    db,
+    rome.dateStr,
+    locations,
+    options.dropSyncSummary
+  );
   const formattedDate = formatItalianDate(targetDate);
 
-  const subject =
+  const fornoBody =
     report.total_orders === 0
-      ? `Consuntivo Laboratorio Pizz'Orto — ${formattedDate}: 0 ordini previsti per domani`
-      : report.email_preview_subject;
-
-  const text =
-    report.total_orders === 0
-      ? `CONSUNTIVO PRODUZIONE LABORATORIO — Ritiro ${formattedDate}\n\n0 ordini previsti per domani (${formattedDate}) su tutte le sedi (Cesate · Garbagnate · Arese).\n\nNota: eventuale aggiornamento manuale disponibile dal pannello Admin.`
+      ? `CONSUNTIVO PRODUZIONE FORNO PIZZ'ORTO — Ritiro ${formattedDate}\n\n0 ordini Forno previsti per domani (${formattedDate}) su tutte le sedi (Cesate · Garbagnate · Arese).`
       : report.email_preview_body;
+
+  const subject = `Consuntivo Giornaliero Pizz'Orto & Bottega — ${formattedDate} (Forno: ${report.total_orders} · Bottega oggi: ${bottegaDigest.paid_today_count})`;
+  const text = `${fornoBody}\n\n${bottegaDigest.section_text}\n\nNota: gestione completa e dettagli aggiornati disponibili dal pannello Admin.`;
 
   const sentAt = nowIso();
   const emailRes = await sendRealEmail(notifEnv, {
@@ -5196,19 +5846,456 @@ export async function createBottegaPointRequest(
   return _createBottegaPointRequest(db, actor, input);
 }
 
+export async function createPointStockRequest(
+  db: DbClient,
+  actor: AdminSessionUser,
+  input: {
+    channel?: ProductChannel;
+    location_id?: LocationId;
+    menu_item_id: string;
+    variant_id?: string;
+    quantity: number;
+    batch_week?: string;
+    pickup_date?: string;
+    note?: string;
+  }
+): Promise<{
+  channel: ProductChannel;
+  request?: BottegaPointRequestRow;
+  forno_order?: OrderRow | null;
+  message: string;
+}> {
+  await ensureSeeded(db);
+
+  const requestedChannel: ProductChannel =
+    input.channel === 'point_forno' ? 'point_forno' : BOTTEGA_CHANNEL;
+
+  if (requestedChannel !== 'point_forno') {
+    const request = await _createBottegaPointRequest(db, actor, input);
+    return {
+      channel: BOTTEGA_CHANNEL,
+      request,
+      message: `Richiesta scorta Bottega (${request.quantity}× ${request.item_name || 'articolo'}) inserita nel lotto ${request.batch_week}.`,
+    };
+  }
+
+  if (actor.role !== 'super_admin' && actor.role !== 'manager') {
+    throw new AppError(
+      'Permesso negato: solo Super Admin e Manager di sede possono inserire richieste scorta Point.',
+      403
+    );
+  }
+
+  const targetLoc: LocationId =
+    actor.role === 'manager' && actor.location_id
+      ? actor.location_id
+      : isValidLocationId(input.location_id)
+      ? input.location_id
+      : 'cesate';
+
+  if (
+    actor.role === 'manager' &&
+    input.location_id &&
+    actor.location_id &&
+    input.location_id !== actor.location_id
+  ) {
+    throw new AppError('Permesso negato: puoi inserire richieste scorta solo per la tua sede.', 403);
+  }
+
+  const qty = Number(input.quantity);
+  if (!Number.isInteger(qty) || qty < 1 || qty > 5000) {
+    throw new AppError('Quantità richiesta non valida (intero tra 1 e 5000).', 400);
+  }
+
+  const rome = getRomeDateTimeParts();
+  const pickupDate = (input.pickup_date || '').trim() || addDaysToIsoDate(rome.dateStr, 1);
+  if (!isValidIsoDate(pickupDate)) {
+    throw new AppError('Data produzione/consegna non valida (atteso YYYY-MM-DD).', 400);
+  }
+  if (pickupDate < rome.dateStr) {
+    throw new AppError('Non puoi accodare richieste Forno su una data già passata.', 400);
+  }
+  if (pickupDate > addDaysToIsoDate(rome.dateStr, 90)) {
+    throw new AppError('Data consegna troppo lontana (massimo 90 giorni).', 400);
+  }
+
+  const menuItemId = typeof input.menu_item_id === 'string' ? input.menu_item_id.trim() : '';
+  if (!menuItemId) {
+    throw new AppError('Seleziona un articolo del Menu Forno.', 400);
+  }
+
+  const product = await db.first<MenuItem>(
+    "SELECT * FROM menu_items WHERE id = ? AND COALESCE(channel, 'point_forno') = 'point_forno'",
+    [menuItemId]
+  );
+  if (!product) {
+    throw new AppError('Articolo Menu Forno non trovato.', 404);
+  }
+  if (product.is_active !== 1) {
+    throw new AppError(`Il prodotto "${product.name}" risulta disattivato nel listino Forno.`, 400);
+  }
+  if (product.owner_location_id && product.owner_location_id !== targetLoc) {
+    throw new AppError(
+      `Il prodotto "${product.name}" è esclusivo di un'altra sede (${product.owner_location_id}).`,
+      400
+    );
+  }
+
+  const note = (input.note || '').trim().slice(0, 250);
+  if (hasDisallowedControlChars(note, true)) {
+    throw new AppError('Nota non valida.', 400);
+  }
+
+  const location = await getLocationById(db, targetLoc);
+  const now = nowIso();
+  const stockPrefix = `SC-${location.order_prefix}-`;
+
+  const existingOpenOrder = await db.first<OrderRow>(
+    `SELECT * FROM orders
+     WHERE location_id = ?
+       AND pickup_date = ?
+       AND COALESCE(channel, 'point_forno') = 'point_forno'
+       AND order_code LIKE ?
+       AND status = 'pending'
+     ORDER BY created_at DESC
+     LIMIT 1`,
+    [targetLoc, pickupDate, `${stockPrefix}%`]
+  );
+
+  let targetOrderCode = '';
+
+  if (existingOpenOrder) {
+    targetOrderCode = existingOpenOrder.order_code;
+    const existingLine = await db.first<OrderItemRow>(
+      'SELECT * FROM order_items WHERE order_id = ? AND menu_item_id = ? LIMIT 1',
+      [existingOpenOrder.id, product.id]
+    );
+
+    if (existingLine) {
+      await db.run(
+        `UPDATE order_items
+         SET quantity = quantity + ?, unit_price = 0, line_total = 0
+         WHERE id = ?`,
+        [qty, existingLine.id]
+      );
+    } else {
+      await db.run(
+        `INSERT INTO order_items
+          (id, order_id, menu_item_id, item_name, category, source, quantity, unit_price, line_total)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0)`,
+        [
+          `oi_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+          existingOpenOrder.id,
+          product.id,
+          product.name,
+          product.category,
+          product.source,
+          qty,
+        ]
+      );
+    }
+
+    let logs: OrderNotificationEntry[] = [];
+    try {
+      logs = JSON.parse(existingOpenOrder.notification_log || '[]') as OrderNotificationEntry[];
+    } catch {
+      logs = [];
+    }
+    logs.push({
+      at: now,
+      channel: 'none',
+      recipient: null,
+      message: `Aggiunti ${qty}× ${product.name} da ${actor.name}${note ? ` (${note})` : ''}.`,
+    });
+
+    const combinedNotes = note
+      ? existingOpenOrder.notes
+        ? existingOpenOrder.notes.includes(note)
+          ? existingOpenOrder.notes
+          : `${existingOpenOrder.notes} | ${note}`.slice(0, 500)
+        : note
+      : existingOpenOrder.notes;
+
+    await db.run(
+      `UPDATE orders
+       SET notes = ?, notification_log = ?, updated_at = ?
+       WHERE id = ?`,
+      [combinedNotes, JSON.stringify(logs), now, existingOpenOrder.id]
+    );
+  } else {
+    const baseCode = `${stockPrefix}${pickupDate.replace(/-/g, '').slice(2)}`;
+    for (let suffix = 1; suffix <= 25; suffix += 1) {
+      const candidate = suffix === 1 ? baseCode : `${baseCode}-${suffix}`;
+      const clash = await db.first<{ id: string }>(
+        'SELECT id FROM orders WHERE order_code = ?',
+        [candidate]
+      );
+      if (!clash) {
+        targetOrderCode = candidate;
+        break;
+      }
+    }
+    if (!targetOrderCode) {
+      targetOrderCode = `${baseCode}-${Date.now().toString().slice(-4)}`;
+    }
+
+    const orderId = `ord_sc_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const initialLogs: OrderNotificationEntry[] = [
+      {
+        at: now,
+        channel: 'none',
+        recipient: null,
+        message: `Ordine scorta interna Forno ${targetOrderCode} creato da ${actor.name}: ${qty}× ${product.name}.`,
+      },
+    ];
+
+    await db.run(
+      `INSERT INTO orders
+        (id, order_code, location_id, customer_id, customer_name, customer_phone, customer_email, is_guest, marketing_opt_in, pickup_date, pickup_slot, notes, total_amount, payment_required, payment_status, payment_provider, payment_reference, payment_checkout_url, paid_at, ready_notified_at, status, notification_log, created_at, updated_at, channel)
+       VALUES (?, ?, ?, NULL, ?, NULL, NULL, 0, 0, ?, ?, ?, 0, 0, 'pay_on_pickup', NULL, NULL, NULL, NULL, NULL, 'pending', ?, ?, ?, 'point_forno')`,
+      [
+        orderId,
+        targetOrderCode,
+        targetLoc,
+        `Scorta Magazzino ${location.short_name}`,
+        pickupDate,
+        `Ordine Interno Laboratorio (${actor.name})`,
+        note,
+        JSON.stringify(initialLogs),
+        now,
+        now,
+      ]
+    );
+
+    await db.run(
+      `INSERT INTO order_items
+        (id, order_id, menu_item_id, item_name, category, source, quantity, unit_price, line_total)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0)`,
+      [
+        `oi_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+        orderId,
+        product.id,
+        product.name,
+        product.category,
+        product.source,
+        qty,
+      ]
+    );
+  }
+
+  const fornoOrder = await lookupOrderByCode(db, targetOrderCode);
+  return {
+    channel: 'point_forno',
+    forno_order: fornoOrder,
+    message: `Accodati ${qty}× ${product.name} nell'ordine giornaliero ${targetOrderCode} (${location.short_name} · consegna ${formatItalianDate(pickupDate)}) per il Laboratorio.`,
+  };
+}
+
 export async function updateBottegaLogisticsStatus(
   db: DbClient,
   actor: AdminSessionUser,
   notifEnv: NotificationEnv | undefined,
   input: {
-    target_type: 'order_item' | 'order' | 'point_request' | 'batch_hub_arrival';
+    target_type: 'order_item' | 'order' | 'point_request' | 'batch_hub_arrival' | 'forno_stock_item';
     target_id: string;
     action: 'received_at_hub' | 'received_at_point' | 'picked_up' | 'cancelled';
   }
 ): Promise<{ updated_count: number; message: string }> {
   await ensureSeeded(db);
+
+  if (input.target_type === 'forno_stock_item') {
+    if (actor.role !== 'super_admin' && actor.role !== 'manager') {
+      throw new AppError(
+        'Permesso negato: solo Super Admin o Manager possono rimuovere righe scorta Forno.',
+        403
+      );
+    }
+    if (input.action !== 'cancelled') {
+      throw new AppError('Azione non supportata su riga scorta Forno.', 400);
+    }
+    const line = await db.first<OrderItemRow>('SELECT * FROM order_items WHERE id = ?', [
+      input.target_id,
+    ]);
+    if (!line) throw new AppError('Riga scorta Forno non trovata.', 404);
+    const parentOrder = await db.first<OrderRow>('SELECT * FROM orders WHERE id = ?', [
+      line.order_id,
+    ]);
+    if (
+      !parentOrder ||
+      !parentOrder.order_code.startsWith('SC-') ||
+      (parentOrder.channel && parentOrder.channel !== 'point_forno')
+    ) {
+      throw new AppError('Riga non appartenente a una richiesta scorta interna Forno.', 400);
+    }
+    if (actor.role === 'manager' && actor.location_id && parentOrder.location_id !== actor.location_id) {
+      throw new AppError('Permesso negato: puoi gestire solo richieste della tua sede.', 403);
+    }
+    if (parentOrder.status !== 'pending') {
+      throw new AppError(
+        'Ordine già preso in carico dal Laboratorio: gestisci lo stato dalla scheda Report & Ordini.',
+        400
+      );
+    }
+
+    await db.run('DELETE FROM order_items WHERE id = ?', [line.id]);
+    const remaining = await db.first<{ cnt: number }>(
+      'SELECT COUNT(*) as cnt FROM order_items WHERE order_id = ?',
+      [parentOrder.id]
+    );
+    const now = nowIso();
+    if (!remaining || Number(remaining.cnt) === 0) {
+      await db.run("UPDATE orders SET status = 'cancelled', updated_at = ? WHERE id = ?", [
+        now,
+        parentOrder.id,
+      ]);
+    } else {
+      await db.run('UPDATE orders SET updated_at = ? WHERE id = ?', [now, parentOrder.id]);
+    }
+
+    return {
+      updated_count: 1,
+      message: `Rimossa la riga ${line.quantity}× ${line.item_name} dall'ordine Laboratorio ${parentOrder.order_code}.`,
+    };
+  }
+
   const locations = await getLocations(db);
-  return _updateBottegaLogisticsStatus(db, actor, notifEnv, input, locations);
+  return _updateBottegaLogisticsStatus(
+    db,
+    actor,
+    notifEnv,
+    {
+      ...input,
+      target_type: input.target_type,
+    },
+    locations
+  );
+}
+
+export async function markBottegaOrderPaidInStore(
+  db: DbClient,
+  actor: AdminSessionUser,
+  notifEnv: NotificationEnv | undefined,
+  input: { order_id?: string }
+): Promise<{ order: OrderRow; already_paid: boolean; message: string }> {
+  await ensureSeeded(db);
+
+  if (actor.role === 'lab' || actor.role === 'warehouse') {
+    throw new AppError(
+      'Permesso negato: la registrazione pagamenti in negozio è riservata a Super Admin, Manager o Staff di sede.',
+      403
+    );
+  }
+
+  const orderId = String(input.order_id || '').trim();
+  if (!orderId) {
+    throw new AppError('ID ordine obbligatorio.', 400);
+  }
+
+  const rawOrder = await db.first<OrderRow>('SELECT * FROM orders WHERE id = ?', [orderId]);
+  if (!rawOrder) {
+    throw new AppError('Ordine Bottega non trovato.', 404);
+  }
+  if (rawOrder.channel !== BOTTEGA_CHANNEL) {
+    throw new AppError('Questa azione è riservata agli ordini Bottega Tipica.', 400);
+  }
+  if (rawOrder.status === 'cancelled') {
+    throw new AppError('Impossibile segnare come pagato un ordine già annullato.', 400);
+  }
+
+  if (
+    (actor.role === 'manager' || actor.role === 'staff') &&
+    actor.location_id &&
+    rawOrder.location_id !== actor.location_id
+  ) {
+    throw new AppError(
+      'Permesso negato: puoi registrare pagamenti solo per gli ordini della tua sede.',
+      403
+    );
+  }
+
+  if (rawOrder.payment_status === 'paid') {
+    const existing = await lookupOrderByCode(db, rawOrder.order_code);
+    return {
+      order: existing || rawOrder,
+      already_paid: true,
+      message: `Ordine ${rawOrder.order_code} già registrato come pagato.`,
+    };
+  }
+
+  const now = nowIso();
+  const paymentRef = `IN_STORE_${actor.id}_${Date.now()}`;
+  let logs: OrderNotificationEntry[] = [];
+  try {
+    logs = JSON.parse(rawOrder.notification_log || '[]') as OrderNotificationEntry[];
+  } catch {
+    logs = [];
+  }
+  logs.push({
+    at: now,
+    channel: 'none',
+    recipient: rawOrder.customer_email || rawOrder.customer_phone,
+    message: `Pagamento in negozio confermato da ${actor.name} (${actor.role}). Ordine ammesso in lavorazione/lotto.`,
+    status: 'sent',
+    provider: 'in_store',
+  });
+
+  const upd = await db.run(
+    `UPDATE orders
+     SET payment_status = 'paid',
+         payment_provider = 'in_store',
+         payment_reference = ?,
+         payment_checkout_url = NULL,
+         paid_at = ?,
+         notification_log = ?,
+         updated_at = ?
+     WHERE id = ? AND payment_status != 'paid' AND status != 'cancelled'`,
+    [paymentRef, now, JSON.stringify(logs), now, rawOrder.id]
+  );
+
+  if (upd.changes > 0) {
+    await finalizeBottegaOrderOnPaid(db, rawOrder);
+
+    const enrichedAfter = await lookupOrderByCode(db, rawOrder.order_code);
+    if (enrichedAfter && enrichedAfter.customer_email) {
+      const location = await getLocationById(db, enrichedAfter.location_id);
+      const delivery = await sendOrderConfirmationEmail(
+        db,
+        notifEnv,
+        enrichedAfter,
+        location,
+        formatItalianDate(enrichedAfter.pickup_date),
+        'payment_paid'
+      );
+      if (delivery) {
+        logs.push({
+          at: delivery.created_at,
+          channel: 'email',
+          recipient: enrichedAfter.customer_email,
+          message:
+            delivery.status === 'sent'
+              ? `Ricevuta pagamento inviata via email (${delivery.provider}).`
+              : delivery.status === 'skipped'
+              ? 'Ricevuta pagamento registrata (provider email non configurato).'
+              : `Errore invio ricevuta pagamento: ${delivery.error_message || 'errore'}`,
+          status: delivery.status,
+          provider: delivery.provider,
+        });
+        await db.run('UPDATE orders SET notification_log = ? WHERE id = ?', [
+          JSON.stringify(logs),
+          rawOrder.id,
+        ]);
+      }
+    }
+  }
+
+  const finalOrder = (await lookupOrderByCode(db, rawOrder.order_code)) || rawOrder;
+  return {
+    order: finalOrder,
+    already_paid: upd.changes === 0,
+    message: finalOrder.batch_week
+      ? `Ordine ${finalOrder.order_code} segnato come pagato in negozio e inserito nel lotto ${finalOrder.batch_week}.`
+      : `Ordine ${finalOrder.order_code} segnato come pagato in negozio (pronta consegna impegnata).`,
+  };
 }
 
 export async function getBottegaAdminOverview(
@@ -5218,11 +6305,106 @@ export async function getBottegaAdminOverview(
 ): Promise<BottegaLogisticsOverview> {
   await ensureSeeded(db);
   const locations = await getLocations(db);
-  return _getBottegaAdminOverview(db, actor, {
+  const overview = await _getBottegaAdminOverview(db, actor, {
     batchWeek: options?.batchWeek,
     locationId: options?.locationId,
     locations,
   });
+
+  const rome = getRomeDateTimeParts();
+  const defaultFornoPickupDate = addDaysToIsoDate(rome.dateStr, 1);
+
+  const enforcedLoc: LocationId | 'all' =
+    (actor.role === 'staff' || actor.role === 'manager') && actor.location_id
+      ? actor.location_id
+      : options?.locationId && options.locationId !== 'all' && isValidLocationId(options.locationId)
+      ? options.locationId
+      : 'all';
+
+  const fornoStockRows =
+    enforcedLoc === 'all'
+      ? await db.all<{
+          id: string;
+          order_id: string;
+          order_code: string;
+          location_id: LocationId;
+          pickup_date: string;
+          pickup_slot: string;
+          menu_item_id: string;
+          item_name: string;
+          category: string;
+          quantity: number;
+          order_status: OrderStatus;
+          note: string;
+          created_at: string;
+          updated_at: string;
+        }>(
+          `SELECT oi.id, o.id AS order_id, o.order_code, COALESCE(o.location_id, 'cesate') AS location_id,
+                  o.pickup_date, o.pickup_slot, oi.menu_item_id, oi.item_name, oi.category, oi.quantity,
+                  o.status AS order_status, o.notes AS note, o.created_at, o.updated_at
+           FROM order_items oi
+           INNER JOIN orders o ON o.id = oi.order_id
+           WHERE COALESCE(o.channel, 'point_forno') = 'point_forno'
+             AND o.order_code LIKE 'SC-%'
+             AND o.status != 'cancelled'
+             AND o.pickup_date >= ?
+           ORDER BY o.pickup_date ASC, o.created_at DESC
+           LIMIT 100`,
+          [rome.dateStr]
+        )
+      : await db.all<{
+          id: string;
+          order_id: string;
+          order_code: string;
+          location_id: LocationId;
+          pickup_date: string;
+          pickup_slot: string;
+          menu_item_id: string;
+          item_name: string;
+          category: string;
+          quantity: number;
+          order_status: OrderStatus;
+          note: string;
+          created_at: string;
+          updated_at: string;
+        }>(
+          `SELECT oi.id, o.id AS order_id, o.order_code, COALESCE(o.location_id, 'cesate') AS location_id,
+                  o.pickup_date, o.pickup_slot, oi.menu_item_id, oi.item_name, oi.category, oi.quantity,
+                  o.status AS order_status, o.notes AS note, o.created_at, o.updated_at
+           FROM order_items oi
+           INNER JOIN orders o ON o.id = oi.order_id
+           WHERE COALESCE(o.channel, 'point_forno') = 'point_forno'
+             AND o.order_code LIKE 'SC-%'
+             AND o.status != 'cancelled'
+             AND o.pickup_date >= ?
+             AND COALESCE(o.location_id, 'cesate') = ?
+           ORDER BY o.pickup_date ASC, o.created_at DESC
+           LIMIT 100`,
+          [rome.dateStr, enforcedLoc]
+        );
+
+  const fornoPointRequests: FornoPointRequestRow[] = fornoStockRows.map((row) => ({
+    id: row.id,
+    order_id: row.order_id,
+    order_code: row.order_code,
+    location_id: isValidLocationId(row.location_id) ? row.location_id : 'cesate',
+    pickup_date: row.pickup_date,
+    menu_item_id: row.menu_item_id,
+    item_name: row.item_name,
+    category: row.category,
+    quantity: Number(row.quantity || 0),
+    order_status: row.order_status,
+    note: row.note || '',
+    requested_by: row.pickup_slot || 'Point',
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+  }));
+
+  return {
+    ...overview,
+    default_forno_pickup_date: defaultFornoPickupDate,
+    forno_point_requests: fornoPointRequests,
+  };
 }
 
 export async function exportBottegaBatchCsv(
@@ -5233,6 +6415,34 @@ export async function exportBottegaBatchCsv(
   await ensureSeeded(db);
   const locations = await getLocations(db);
   return _exportBottegaBatchCsv(db, actor, batchWeek, locations);
+}
+
+export async function submitBottegaBatchToDropSync(
+  db: DbClient,
+  actor: AdminSessionUser,
+  env: DropSyncEnv,
+  batchWeek: string,
+  locationsOrOptions?: { notes?: string }
+): Promise<DropSyncBatchSubmitResult> {
+  await ensureSeeded(db);
+  const locations = await getLocations(db);
+  return _submitBottegaBatchToDropSync(db, actor, env, batchWeek, locations, locationsOrOptions);
+}
+
+export async function dispatchDailyBottegaOrdersToDropSync(
+  db: DbClient,
+  env: DropSyncEnv
+): Promise<DropSyncDailyDispatchSummary> {
+  await ensureSeeded(db);
+  const locations = await getLocations(db);
+  return _dispatchPendingBottegaOrdersToDropSync(db, env, locations);
+}
+
+export async function listDropSyncOrdersAdmin(
+  actor: AdminSessionUser,
+  env: DropSyncEnv
+): Promise<DropSyncOrderResponse[]> {
+  return _listDropSyncOrdersForAdmin(actor, env);
 }
 
 // ============================================================
@@ -5506,52 +6716,28 @@ export async function updateCatalogSource(
          WHERE COALESCE(channel, 'point_forno') = ? AND supplier_id = ?`,
         [BOTTEGA_CHANNEL, sourceId]
       );
+      const itemUpdates: Array<() => Promise<unknown>> = [];
       for (const it of supplierItems) {
-        const variants = await db.all<BottegaVariantRow>(
-          'SELECT * FROM ds_variants WHERE menu_item_id = ? ORDER BY sort_order ASC',
-          [it.id]
-        );
-        if (variants.length > 0) {
-          const validPrices: number[] = [];
-          for (const v of variants) {
-            if (v.pricing_mode !== 'manual' && v.supplier_price !== null) {
-              const vp = calculateBottegaSellingPrice(v.supplier_price, nextMarkup);
-              await db.run('UPDATE ds_variants SET price = ?, updated_at = ? WHERE id = ?', [
-                vp,
-                now,
-                v.id,
-              ]);
-              if (v.is_active === 1) validPrices.push(vp);
-            } else if (v.is_active === 1 && v.price > 0) {
-              validPrices.push(v.price);
-            }
-          }
-          if (validPrices.length > 0) {
-            const minPrice = Math.min(...validPrices);
-            await db.run(
-              'UPDATE menu_items SET price = ?, markup_pct = ?, updated_at = ? WHERE id = ?',
-              [minPrice, nextMarkup, now, it.id]
-            );
-          } else {
-            await db.run('UPDATE menu_items SET markup_pct = ?, updated_at = ? WHERE id = ?', [
+        if (it.pricing_mode !== 'manual' && it.supplier_price !== null && it.supplier_price !== undefined) {
+          const nextPrice = calculateBottegaSellingPrice(it.supplier_price, nextMarkup);
+          itemUpdates.push(() =>
+            db.run(
+              'UPDATE menu_items SET price = ?, official_price = ?, markup_pct = ?, has_variants = 0, updated_at = ? WHERE id = ?',
+              [nextPrice, nextPrice, nextMarkup, now, it.id]
+            )
+          );
+        } else {
+          itemUpdates.push(() =>
+            db.run('UPDATE menu_items SET markup_pct = ?, updated_at = ? WHERE id = ?', [
               nextMarkup,
               now,
               it.id,
-            ]);
-          }
-        } else if (it.pricing_mode !== 'manual' && it.supplier_price !== null && it.supplier_price !== undefined) {
-          const nextPrice = calculateBottegaSellingPrice(it.supplier_price, nextMarkup);
-          await db.run(
-            'UPDATE menu_items SET price = ?, markup_pct = ?, updated_at = ? WHERE id = ?',
-            [nextPrice, nextMarkup, now, it.id]
+            ])
           );
-        } else {
-          await db.run('UPDATE menu_items SET markup_pct = ?, updated_at = ? WHERE id = ?', [
-            nextMarkup,
-            now,
-            it.id,
-          ]);
         }
+      }
+      for (let i = 0; i < itemUpdates.length; i += 15) {
+        await Promise.all(itemUpdates.slice(i, i + 15).map((fn) => fn()));
       }
     }
   }
@@ -5636,7 +6822,7 @@ export async function getUnifiedListino(
     const srcMeta = sourceMetaMap.get(srcId);
     const markupPct = Number(srcMeta?.markup_pct ?? item.markup_pct ?? 50);
     const sourceLabel = item.supplier_name || srcMeta?.name || 'Bottega DropSync';
-    const variants = item.variants ?? [];
+    const variants = item.source === 'dropsync' ? [] : item.variants ?? [];
 
     if (variants.length > 0) {
       for (const v of variants) {
@@ -5801,6 +6987,17 @@ export async function updateUnifiedListinoItem(
       nextManualPrice = null;
       nextPrice = calculateBottegaSellingPrice(Number(variant.supplier_price), markupPct);
     } else if (parsedPrice !== undefined) {
+      if (
+        product.source === 'dropsync' &&
+        variant.supplier_price !== null &&
+        variant.supplier_price !== undefined &&
+        parsedPrice < Number(variant.supplier_price)
+      ) {
+        throw new AppError(
+          `Il prezzo vendita (${parsedPrice.toFixed(2)} €) non può essere inferiore al costo fornitore (${Number(variant.supplier_price).toFixed(2)} €).`,
+          400
+        );
+      }
       nextPricingMode = 'manual';
       nextManualPrice = parsedPrice;
       nextPrice = parsedPrice;
@@ -5855,6 +7052,17 @@ export async function updateUnifiedListinoItem(
       nextPrice = calculateBottegaSellingPrice(Number(product.supplier_price), markupPct);
       nextMissing = 0;
     } else if (parsedPrice !== undefined) {
+      if (
+        product.source === 'dropsync' &&
+        product.supplier_price !== null &&
+        product.supplier_price !== undefined &&
+        parsedPrice < Number(product.supplier_price)
+      ) {
+        throw new AppError(
+          `Il prezzo vendita (${parsedPrice.toFixed(2)} €) non può essere inferiore al costo fornitore (${Number(product.supplier_price).toFixed(2)} €).`,
+          400
+        );
+      }
       nextPricingMode = 'manual';
       nextPrice = parsedPrice;
       nextMissing = parsedPrice > 0 ? 0 : 1;

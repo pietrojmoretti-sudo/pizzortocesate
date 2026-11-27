@@ -32,7 +32,6 @@ import {
   Tag,
   Trash2,
   Truck,
-  Upload,
   UserCheck,
   Users,
 } from 'lucide-react';
@@ -168,12 +167,6 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const [markupDrafts, setMarkupDrafts] = useState<Record<string, string>>({});
   const [syncFeedback, setSyncFeedback] = useState<string | null>(null);
   const [catalogFeedback, setCatalogFeedback] = useState<string | null>(null);
-
-  // Manual JSON/CSV fallback import state (moved to Catalogo & Sync)
-  const [importFormat, setImportFormat] = useState<'json' | 'csv'>('json');
-  const [importSupplierName, setImportSupplierName] = useState('Macchia del Barone');
-  const [importText, setImportText] = useState('');
-  const [importRunning, setImportRunning] = useState(false);
 
   // Global Unified Listino state
   const [listinoItems, setListinoItems] = useState<UnifiedListinoRow[]>([]);
@@ -800,29 +793,6 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       return;
     }
     await handleUpdateCatalogSource(source.id, { markup_pct: parsed });
-  };
-
-  const handleManualCatalogImport = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!importText.trim()) return;
-    setImportRunning(true);
-    setSyncFeedback(null);
-    try {
-      const res = await api.admin.bottega.manualImport({
-        format: importFormat,
-        payload: importText,
-        supplier_name: importSupplierName.trim() || 'Fornitore Manuale',
-      });
-      setImportText('');
-      await Promise.all([loadCatalogData(), onDataChanged()]);
-      setSyncFeedback(
-        `Import manuale completato (+${res.sync_log.added_count} nuovi, ${res.sync_log.updated_count} aggiornati).`
-      );
-    } catch (err) {
-      setSyncFeedback(err instanceof Error ? err.message : 'Errore importazione manuale');
-    } finally {
-      setImportRunning(false);
-    }
   };
 
   const handleAddLocalProduct = async (e: React.FormEvent) => {
@@ -1768,10 +1738,20 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                           {ord.notes ? ` · Note: ${ord.notes}` : ''}
                         </p>
                         <p className="text-[11px] font-medium">
-                          {ord.payment_status === 'paid' ? (
+                          {ord.order_code.startsWith('SC-') ? (
+                            <span className="text-[#991B1B]">
+                              Scorta interna Point · Ordine Laboratorio
+                            </span>
+                          ) : ord.payment_status === 'paid' ? (
                             <span className="text-emerald-700">
                               Pagato online ({ord.payment_provider || 'online'})
                             </span>
+                          ) : ord.payment_status === 'partially_refunded' ? (
+                            <span className="text-amber-700">
+                              Rimborsato parzialmente ({formatEuro((ord.refunded_amount_cents ?? 0) / 100)})
+                            </span>
+                          ) : ord.payment_status === 'refunded' ? (
+                            <span className="text-[#525866]">Rimborsato</span>
                           ) : (
                             <span className="text-[#525866]">Da incassare al ritiro</span>
                           )}
@@ -1986,7 +1966,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               {/* Metrics Row */}
               <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
                 <div className="rounded-xl border border-[#E4E5E7] bg-white p-4">
-                  <span className="text-xs text-[#525866]">Ordini clienti</span>
+                  <span className="text-xs text-[#525866]">Ordini confermati</span>
                   <p className="mt-1 font-mono text-2xl font-semibold text-[#141619] tabular-nums">
                     {report.total_orders}
                   </p>
@@ -2193,13 +2173,23 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                             {ord.notes ? ` · Note: ${ord.notes}` : ''}
                           </p>
                           <p className="text-[11px] text-[#525866]">
-                            {ord.payment_status === 'paid' ? (
+                            {ord.order_code.startsWith('SC-') ? (
+                              <span className="font-medium text-[#991B1B]">
+                                Ordine interno scorta Point · Incluso in distinta Laboratorio (0,00 €)
+                              </span>
+                            ) : ord.payment_status === 'paid' ? (
                               <span className="font-medium text-emerald-700">
                                 Pagato online ({ord.payment_provider || 'online'})
                                 {ord.payment_required === 1
                                   ? ` · oltre soglia ${formatEuro(settings?.payment_threshold_eur ?? 20)}`
                                   : ` · facoltativo entro ${formatEuro(settings?.payment_threshold_eur ?? 20)}`}
                               </span>
+                            ) : ord.payment_status === 'partially_refunded' ? (
+                              <span className="font-medium text-amber-700">
+                                Rimborsato parzialmente ({formatEuro((ord.refunded_amount_cents ?? 0) / 100)})
+                              </span>
+                            ) : ord.payment_status === 'refunded' ? (
+                              <span className="font-medium text-[#525866]">Rimborsato</span>
                             ) : (
                               <span>
                                 Entro soglia {formatEuro(settings?.payment_threshold_eur ?? 20)}: Pagamento al ritiro
@@ -2986,7 +2976,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                 <div className="flex flex-wrap items-center gap-2 shrink-0">
                   <button
                     type="button"
-                    onClick={() => handleRunUnifiedSync('all')}
+                    onClick={() => handleRunUnifiedSync('all', true)}
                     disabled={syncRunning}
                     className="inline-flex items-center gap-1.5 rounded-lg bg-[#991B1B] px-4 py-2 text-xs font-semibold text-white hover:bg-[#7F1D1D] disabled:opacity-50 whitespace-nowrap"
                   >
@@ -3003,7 +2993,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   </button>
                   <button
                     type="button"
-                    onClick={() => handleRunUnifiedSync('dropsync')}
+                    onClick={() => handleRunUnifiedSync('dropsync', true)}
                     disabled={syncRunning}
                     className="inline-flex items-center gap-1.5 rounded-lg border border-[#E4E5E7] bg-white px-3 py-2 text-xs font-medium text-[#141619] hover:bg-[#F7F7F5] disabled:opacity-50 whitespace-nowrap"
                   >
@@ -3241,67 +3231,13 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
             </div>
           </div>
 
-          {/* Manual Import + Exclusive Local Product (Super Admin only) */}
+          {/* Exclusive Local Product (Super Admin only) */}
           {isSuperAdmin && (
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-              {/* Manual Fallback JSON / CSV Import */}
-              <form
-                onSubmit={handleManualCatalogImport}
-                className="rounded-xl border border-[#E4E5E7] bg-white p-6 space-y-4"
-              >
-                <div className="flex items-center gap-2">
-                  <Upload className="h-4 w-4 text-[#141619]" />
-                  <h2 className="font-display text-xl font-semibold text-[#141619]">
-                    Import Manuale Catalogo (Fallback JSON / CSV)
-                  </h2>
-                </div>
-                <p className="text-xs text-[#525866]">
-                  Importa un nuovo listino fornitore o aggiorna manualmente articoli Bottega applicando il ricarico automatico (+50% difetto 0,10 €).
-                </p>
-                <div className="grid grid-cols-2 gap-3">
-                  <select
-                    value={importFormat}
-                    onChange={(e) => setImportFormat(e.target.value as 'json' | 'csv')}
-                    className="rounded-lg border border-[#E4E5E7] bg-white px-3 py-2 text-xs"
-                  >
-                    <option value="json">Formato JSON</option>
-                    <option value="csv">Formato CSV</option>
-                  </select>
-                  <input
-                    type="text"
-                    value={importSupplierName}
-                    onChange={(e) => setImportSupplierName(e.target.value)}
-                    placeholder="Nome fornitore"
-                    className="rounded-lg border border-[#E4E5E7] px-3 py-2 text-xs"
-                  />
-                </div>
-                <textarea
-                  rows={5}
-                  value={importText}
-                  onChange={(e) => setImportText(e.target.value)}
-                  placeholder={
-                    importFormat === 'json'
-                      ? '[{"title":"Olio EVO Salento","category":"Oli","supplier_price":12.00,"variants":[{"title":"0,50L","price":12.00}]}]'
-                      : 'title;category;supplier_price;sku\nOlio EVO 0,50L;Oli;12.00;MB-EVO-050'
-                  }
-                  className="w-full rounded-lg border border-[#E4E5E7] p-3 font-mono text-xs text-[#141619]"
-                />
-                <button
-                  type="submit"
-                  disabled={importRunning || !importText.trim()}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#141619] px-4 py-2.5 text-xs font-medium text-white hover:bg-[#272A30] disabled:opacity-40"
-                >
-                  <Upload className="h-3.5 w-3.5" />
-                  {importRunning ? 'Importazione...' : 'Importa catalogo manuale'}
-                </button>
-              </form>
-
-              {/* Add Exclusive Local Product */}
-              <div className="rounded-xl border border-[#E4E5E7] bg-white p-6 space-y-4">
-                <div>
-                  <h2 className="font-display text-xl font-semibold text-[#141619]">
-                    Aggiungi Prodotto Esclusivo di Sede
-                  </h2>
+            <div className="rounded-xl border border-[#E4E5E7] bg-white p-6 space-y-4">
+              <div>
+                <h2 className="font-display text-xl font-semibold text-[#141619]">
+                  Aggiungi Prodotto Esclusivo di Sede
+                </h2>
                   <p className="mt-1 text-xs text-[#525866]">
                     Disponibile esclusivamente nella vetrina del Point selezionato e protetto dal sync automatico.
                   </p>
@@ -3393,7 +3329,6 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                     Salva prodotto esclusivo
                   </button>
                 </form>
-              </div>
             </div>
           )}
         </div>
@@ -3409,7 +3344,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   Listino Prezzi Unico Multi-Sede ({filteredListino.length} / {listinoItems.length} righe)
                 </h2>
                 <p className="mt-1 text-xs text-[#525866]">
-                  Prezzo di vendita uguale su Cesate, Garbagnate, Arese e Domicilio · Una riga per formato/variante · Passa il mouse sul nome articolo per leggere la descrizione completa.
+                  Prezzo di vendita uguale su Cesate, Garbagnate, Arese e Domicilio · Catalogo 1 a 1 per ogni referenza DropSync · Passa il mouse sul nome articolo per leggere la descrizione completa.
                 </p>
               </div>
               <button
@@ -3513,7 +3448,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                 <table className="w-full text-left text-xs">
                   <thead className="border-b border-[#E4E5E7] bg-[#F7F7F5] font-semibold text-[#525866]">
                     <tr>
-                      <th className="px-4 py-3 min-w-[260px]">Articolo / Formato</th>
+                      <th className="px-4 py-3 min-w-[260px]">Articolo</th>
                       <th className="px-3 py-3 min-w-[160px]">Fornitore / Categoria</th>
                       {isSuperAdmin && <th className="px-3 py-3 text-right">Base &amp; Calcolato</th>}
                       <th className="px-3 py-3 min-w-[240px]">Prezzo Vendita (€)</th>

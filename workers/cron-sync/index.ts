@@ -1,5 +1,6 @@
 import { createWorkerD1Client, type CloudflareD1Binding } from '../../shared/db-adapter';
 import {
+  dispatchDailyBottegaOrdersToDropSync,
   ensureSeeded,
   getDropSyncConfig,
   getLabReport,
@@ -35,7 +36,10 @@ export default {
       );
       if (getDropSyncConfig(env).configured) {
         try {
-          const dsLog = await syncBottegaFromDropSync(db, env, { triggerType: 'cron' });
+          const dsLog = await syncBottegaFromDropSync(db, env, {
+            triggerType: 'cron',
+            fullReconcile: true,
+          });
           console.log(
             `[Cron DropSync] Status=${dsLog.status} Sources=${dsLog.sources_count} Added=${dsLog.added_count} Updated=${dsLog.updated_count} Deactivated=${dsLog.deactivated_count}`
           );
@@ -50,11 +54,22 @@ export default {
     }
 
     if (rome.hour === 19) {
+      let dropSyncSummary = undefined;
+      try {
+        dropSyncSummary = await dispatchDailyBottegaOrdersToDropSync(db, env);
+        console.log(
+          `[Cron 19:00 DropSync Dispatch] Configured=${dropSyncSummary.configured} Orders=${dropSyncSummary.dispatched_orders} PointReqs=${dropSyncSummary.dispatched_point_requests} Skipped=${dropSyncSummary.skipped_already_sent} Errors=${dropSyncSummary.errors.length}`
+        );
+      } catch (err) {
+        console.error('[Cron 19:00 DropSync Dispatch Error]', err);
+      }
+
       const dispatched = await sendLabConsolidatedReport(db, env, {
         dispatchType: 'auto_19',
+        dropSyncSummary,
       });
       console.log(
-        `[Cron 19:00 Lab Dispatch] Skipped=${dispatched.skipped_already_sent} Date=${dispatched.log.pickup_date} Orders=${dispatched.log.total_orders} Status=${dispatched.log.status}`
+        `[Cron 19:00 Lab+Bottega Dispatch] Skipped=${dispatched.skipped_already_sent} Date=${dispatched.log.pickup_date} Orders=${dispatched.log.total_orders} Status=${dispatched.log.status}`
       );
     }
   },

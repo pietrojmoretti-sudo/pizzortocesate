@@ -424,6 +424,7 @@ export const api = {
         return requestJson<{
           overview: BottegaLogisticsOverview;
           catalog: MenuItem[];
+          forno_catalog?: MenuItem[];
           settings: BottegaSettings;
         }>(`/api/admin/bottega/overview${q ? `?${q}` : ''}`);
       },
@@ -474,19 +475,31 @@ export const api = {
           body: JSON.stringify(payload),
         }),
       createPointRequest: (payload: {
+        channel?: 'bottega_dropship' | 'point_forno';
         location_id?: LocationId;
         menu_item_id: string;
         variant_id?: string;
         quantity: number;
         batch_week?: string;
+        pickup_date?: string;
         note?: string;
       }) =>
-        requestJson<{ request: BottegaPointRequestRow }>('/api/admin/bottega/point-requests', {
+        requestJson<{
+          channel?: 'bottega_dropship' | 'point_forno';
+          request?: BottegaPointRequestRow;
+          forno_order?: OrderRow | null;
+          message?: string;
+        }>('/api/admin/bottega/point-requests', {
           method: 'POST',
           body: JSON.stringify(payload),
         }),
       updateLogistics: (payload: {
-        target_type: 'order_item' | 'order' | 'point_request' | 'batch_hub_arrival';
+        target_type:
+          | 'order_item'
+          | 'order'
+          | 'point_request'
+          | 'batch_hub_arrival'
+          | 'forno_stock_item';
         target_id: string;
         action: Extract<
           BottegaLogisticsStatus,
@@ -497,6 +510,14 @@ export const api = {
           method: 'POST',
           body: JSON.stringify(payload),
         }),
+      markOrderPaid: (order_id: string) =>
+        requestJson<{ order: OrderRow; already_paid: boolean; message: string }>(
+          '/api/admin/bottega/mark-paid',
+          {
+            method: 'POST',
+            body: JSON.stringify({ order_id }),
+          }
+        ),
       adjustStock: (payload: {
         warehouse_id: LocationId;
         menu_item_id: string;
@@ -557,6 +578,32 @@ export const api = {
         link.click();
         link.remove();
         URL.revokeObjectURL(blobUrl);
+      },
+      submitDropSyncOrder: (batchWeek: string, notes?: string) =>
+        requestJson<{
+          batch_week: string;
+          external_order_ref: string;
+          submitted_items_count: number;
+          skipped_items: Array<{ item_name: string; reason: string }>;
+          dropsync_order: {
+            id: string;
+            external_order_ref: string;
+            status: string;
+            total_gross?: number;
+          };
+        }>('/api/admin/bottega/dropsync-order', {
+          method: 'POST',
+          body: JSON.stringify({ batch_week: batchWeek, notes }),
+        }),
+      listDropSyncOrders: (params?: { status?: string; limit?: number; offset?: number }) => {
+        const qs = new URLSearchParams();
+        if (params?.status) qs.set('status', params.status);
+        if (params?.limit) qs.set('limit', String(params.limit));
+        if (params?.offset) qs.set('offset', String(params.offset));
+        const q = qs.toString();
+        return requestJson<{ orders: unknown[] }>(
+          `/api/admin/bottega/dropsync-orders${q ? `?${q}` : ''}`
+        );
       },
     },
   },

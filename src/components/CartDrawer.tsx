@@ -50,6 +50,7 @@ export interface BottegaCartEntry {
 
 const PROVIDER_LABELS: Record<PaymentProvider, string> = {
   stripe: 'Carta / Apple Pay / Google Pay (Stripe)',
+  dropsync_stripe: 'Carta / Apple Pay / Google Pay (Stripe)',
   revolut: 'Revolut Business',
   satispay: 'Satispay',
   demo: 'Checkout Test Demo (Locale)',
@@ -129,6 +130,7 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
   const [notes, setNotes] = useState('');
   const [paymentChoice, setPaymentChoice] = useState<PaymentChoice>('pay_on_pickup');
   const [selectedProvider, setSelectedProvider] = useState<PaymentProvider>('stripe');
+  const [bottegaProvider, setBottegaProvider] = useState<PaymentProvider>('dropsync_stripe');
   const [submitting, setSubmitting] = useState(false);
   const [redirectingGateway, setRedirectingGateway] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -143,12 +145,21 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
   const [deliveryAddress, setDeliveryAddress] = useState('');
 
   const activeProviders = paymentCapabilities?.active_providers ?? [];
+  const bottegaProviders: PaymentProvider[] = paymentCapabilities?.dropsync_stripe
+    ? ['dropsync_stripe', ...activeProviders.filter((p) => p !== 'dropsync_stripe')]
+    : activeProviders;
 
   useEffect(() => {
     if (activeProviders.length > 0 && !activeProviders.includes(selectedProvider)) {
       setSelectedProvider(activeProviders[0]);
     }
   }, [activeProviders, selectedProvider]);
+
+  useEffect(() => {
+    if (bottegaProviders.length > 0 && !bottegaProviders.includes(bottegaProvider)) {
+      setBottegaProvider(bottegaProviders[0]);
+    }
+  }, [bottegaProviders, bottegaProvider]);
 
   useEffect(() => {
     if (verifiedOrder) {
@@ -418,18 +429,20 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
       setErrorMsg('Inserisci indirizzo completo (via, civico, CAP, comune) per la consegna da Garbagnate.');
       return;
     }
+    const trimmedEmail = customerEmail.trim();
+    if (!trimmedEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmedEmail)) {
+      setErrorMsg('Inserisci un indirizzo email valido per completare il pagamento Bottega Tipica.');
+      return;
+    }
 
     setSubmitting(true);
     try {
       let activeCustomerId = loggedCustomer?.id ?? null;
 
       if (checkoutMode === 'account' && !loggedCustomer) {
-        if (!customerEmail.trim() && !customerPhone.trim()) {
-          throw new Error('Per creare un account inserisci almeno Email o Telefono.');
-        }
         const regRes = await api.registerCustomer({
           name: customerName,
-          email: customerEmail || undefined,
+          email: trimmedEmail,
           phone: customerPhone || undefined,
           password,
           marketing_opt_in: marketingOptIn,
@@ -445,7 +458,7 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
         delivery_address: bottegaFulfillment === 'home_delivery' ? deliveryAddress.trim() : undefined,
         customer_name: customerName,
         customer_phone: customerPhone || undefined,
-        customer_email: customerEmail || undefined,
+        customer_email: trimmedEmail,
         customer_id: activeCustomerId,
         is_guest: checkoutMode === 'guest',
         marketing_opt_in: marketingOptIn,
@@ -465,10 +478,10 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
       onOrderCreated(res.order);
       onClearBottegaCart();
 
-      if (res.order.payment_status === 'awaiting_payment' && activeProviders.length > 0) {
-        const providerToUse = activeProviders.includes(selectedProvider)
-          ? selectedProvider
-          : activeProviders[0];
+      if (res.order.payment_status === 'awaiting_payment' && bottegaProviders.length > 0) {
+        const providerToUse = bottegaProviders.includes(bottegaProvider)
+          ? bottegaProvider
+          : bottegaProviders[0];
         const checkout = await api.createCheckout({
           order_code: res.order.order_code,
           provider: providerToUse,
@@ -513,6 +526,10 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
               {confirmedOrder
                 ? confirmedOrder.payment_status === 'paid'
                   ? 'Ordine & Pagamento Confermati'
+                  : confirmedOrder.payment_status === 'partially_refunded'
+                  ? 'Ordine con Rimborso Parziale'
+                  : confirmedOrder.payment_status === 'refunded'
+                  ? 'Ordine Rimborsato'
                   : confirmedOrder.payment_status === 'awaiting_payment'
                   ? 'Ordine in Attesa di Pagamento'
                   : 'Prenotazione Confermata'
@@ -620,44 +637,57 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
                   </div>
                   {confirmedOrder.status !== 'cancelled' && (
                     <div className="space-y-2.5">
-                      {activeProviders.length > 0 && (
-                        <div className="space-y-2">
-                          <label className="block text-xs font-medium text-amber-950">
-                            Gateway per pagare ora
-                          </label>
-                          <select
-                            value={
-                              activeProviders.includes(selectedProvider)
-                                ? selectedProvider
-                                : activeProviders[0]
-                            }
-                            onChange={(e) => setSelectedProvider(e.target.value as PaymentProvider)}
-                            className="w-full rounded-lg border border-amber-200 bg-white px-3 py-2 text-xs text-[#141619]"
-                          >
-                            {activeProviders.map((p) => (
-                              <option key={p} value={p}>
-                                {PROVIDER_LABELS[p]}
-                              </option>
-                            ))}
-                          </select>
-                          <button
-                            type="button"
-                            disabled={submitting || redirectingGateway}
-                            onClick={() =>
-                              handleRetryOnlineFromReceipt(
-                                confirmedOrder,
-                                activeProviders.includes(selectedProvider)
-                                  ? selectedProvider
-                                  : activeProviders[0]
-                              )
-                            }
-                            className="inline-flex w-full items-center justify-center gap-2 rounded-lg bg-[#991B1B] px-4 py-2.5 text-xs font-semibold text-white hover:bg-[#7F1D1D] disabled:opacity-50"
-                          >
-                            <ExternalLink className="h-3.5 w-3.5" />
-                            {redirectingGateway ? 'Reindirizzamento...' : 'Riprova pagamento online'}
-                          </button>
-                        </div>
-                      )}
+                      {(() => {
+                        const receiptProviders =
+                          confirmedOrder.channel === 'bottega_dropship'
+                            ? bottegaProviders
+                            : activeProviders;
+                        const receiptSelected =
+                          confirmedOrder.channel === 'bottega_dropship'
+                            ? bottegaProviders.includes(bottegaProvider)
+                              ? bottegaProvider
+                              : bottegaProviders[0]
+                            : activeProviders.includes(selectedProvider)
+                            ? selectedProvider
+                            : activeProviders[0];
+                        if (receiptProviders.length === 0) return null;
+                        return (
+                          <div className="space-y-2">
+                            <label className="block text-xs font-medium text-amber-950">
+                              Gateway per pagare ora
+                            </label>
+                            <select
+                              value={receiptSelected}
+                              onChange={(e) => {
+                                const val = e.target.value as PaymentProvider;
+                                if (confirmedOrder.channel === 'bottega_dropship') {
+                                  setBottegaProvider(val);
+                                } else {
+                                  setSelectedProvider(val);
+                                }
+                              }}
+                              className="w-full rounded-lg border border-amber-200 bg-white px-3 py-2 text-xs text-[#141619]"
+                            >
+                              {receiptProviders.map((p) => (
+                                <option key={p} value={p}>
+                                  {PROVIDER_LABELS[p]}
+                                </option>
+                              ))}
+                            </select>
+                            <button
+                              type="button"
+                              disabled={submitting || redirectingGateway}
+                              onClick={() =>
+                                handleRetryOnlineFromReceipt(confirmedOrder, receiptSelected)
+                              }
+                              className="inline-flex w-full items-center justify-center gap-2 rounded-lg bg-[#991B1B] px-4 py-2.5 text-xs font-semibold text-white hover:bg-[#7F1D1D] disabled:opacity-50"
+                            >
+                              <ExternalLink className="h-3.5 w-3.5" />
+                              {redirectingGateway ? 'Reindirizzamento...' : 'Riprova pagamento online'}
+                            </button>
+                          </div>
+                        );
+                      })()}
                       {confirmedOrder.channel !== 'bottega_dropship' &&
                         confirmedOrder.payment_required === 0 && (
                           <button
@@ -673,13 +703,41 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
                   )}
                 </div>
               ) : (
-                <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-5">
+                <div
+                  className={`rounded-xl border p-5 ${
+                    confirmedOrder.payment_status === 'refunded'
+                      ? 'border-[#E4E5E7] bg-[#F7F7F5]'
+                      : confirmedOrder.payment_status === 'partially_refunded'
+                      ? 'border-amber-200 bg-amber-50/70'
+                      : 'border-emerald-200 bg-emerald-50/70'
+                  }`}
+                >
                   <div className="flex items-start gap-3">
-                    <CheckCircle2 className="h-6 w-6 text-emerald-700 shrink-0 mt-0.5" />
+                    <CheckCircle2
+                      className={`h-6 w-6 shrink-0 mt-0.5 ${
+                        confirmedOrder.payment_status === 'refunded'
+                          ? 'text-[#525866]'
+                          : confirmedOrder.payment_status === 'partially_refunded'
+                          ? 'text-amber-700'
+                          : 'text-emerald-700'
+                      }`}
+                    />
                     <div>
-                      <p className="text-sm font-medium text-emerald-900">
+                      <p
+                        className={`text-sm font-medium ${
+                          confirmedOrder.payment_status === 'refunded'
+                            ? 'text-[#141619]'
+                            : confirmedOrder.payment_status === 'partially_refunded'
+                            ? 'text-amber-950'
+                            : 'text-emerald-900'
+                        }`}
+                      >
                         {confirmedOrder.payment_status === 'paid'
-                          ? `Pagato online (${confirmedOrder.payment_provider || 'online'}) · Ordine confermato`
+                          ? `Pagato online (${PROVIDER_LABELS[confirmedOrder.payment_provider as PaymentProvider] || confirmedOrder.payment_provider || 'online'}) · Ordine confermato`
+                          : confirmedOrder.payment_status === 'partially_refunded'
+                          ? `Rimborsato parzialmente (${formatEuro((confirmedOrder.refunded_amount_cents ?? 0) / 100)})`
+                          : confirmedOrder.payment_status === 'refunded'
+                          ? 'Ordine rimborsato integralmente'
                           : `Ordine registrato per il ritiro presso ${confirmedOrder.location_name || 'Point'}`}
                       </p>
                       <p className="mt-1 text-xs text-emerald-800">
@@ -753,7 +811,11 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
                   <span className="text-[#525866]">Stato pagamento</span>
                   <span className="font-medium text-[#141619]">
                     {confirmedOrder.payment_status === 'paid'
-                      ? `Pagato online (${confirmedOrder.payment_provider || 'online'})`
+                      ? `Pagato online (${PROVIDER_LABELS[confirmedOrder.payment_provider as PaymentProvider] || confirmedOrder.payment_provider || 'online'})`
+                      : confirmedOrder.payment_status === 'partially_refunded'
+                      ? `Rimborso parziale (${formatEuro((confirmedOrder.refunded_amount_cents ?? 0) / 100)})`
+                      : confirmedOrder.payment_status === 'refunded'
+                      ? 'Rimborsato'
                       : confirmedOrder.payment_status === 'awaiting_payment' ||
                         confirmedOrder.payment_status === 'pending_phase2'
                       ? 'In attesa di pagamento online'
@@ -794,6 +856,10 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
                   <span>
                     {confirmedOrder.payment_status === 'paid'
                       ? 'Totale pagato online'
+                      : confirmedOrder.payment_status === 'partially_refunded'
+                      ? 'Totale ordine (rimborso parziale)'
+                      : confirmedOrder.payment_status === 'refunded'
+                      ? 'Totale rimborsato'
                       : confirmedOrder.payment_status === 'awaiting_payment' ||
                         confirmedOrder.payment_status === 'pending_phase2'
                       ? 'Totale da pagare online'
@@ -1045,20 +1111,31 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
                     />
                   </div>
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    <input
-                      type="tel"
-                      value={customerPhone}
-                      onChange={(e) => setCustomerPhone(e.target.value)}
-                      placeholder="Telefono (consigliato per avviso)"
-                      className="w-full rounded-lg border border-[#E4E5E7] bg-white px-3 py-2 text-sm"
-                    />
-                    <input
-                      type="email"
-                      value={customerEmail}
-                      onChange={(e) => setCustomerEmail(e.target.value)}
-                      placeholder="Email (ricevuta e stato)"
-                      className="w-full rounded-lg border border-[#E4E5E7] bg-white px-3 py-2 text-sm"
-                    />
+                    <div>
+                      <label className="mb-1 block text-xs font-medium text-[#141619]">
+                        Telefono
+                      </label>
+                      <input
+                        type="tel"
+                        value={customerPhone}
+                        onChange={(e) => setCustomerPhone(e.target.value)}
+                        placeholder="Telefono (consigliato per avviso)"
+                        className="w-full rounded-lg border border-[#E4E5E7] bg-white px-3 py-2 text-sm"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-xs font-medium text-[#141619]">
+                        Email <span className="text-[#991B1B]">*</span>
+                      </label>
+                      <input
+                        type="email"
+                        required
+                        value={customerEmail}
+                        onChange={(e) => setCustomerEmail(e.target.value)}
+                        placeholder="Email obbligatoria (ricevuta e Stripe)"
+                        className="w-full rounded-lg border border-[#E4E5E7] bg-white px-3 py-2 text-sm"
+                      />
+                    </div>
                   </div>
                   {checkoutMode === 'account' && !loggedCustomer && (
                     <input
@@ -1089,9 +1166,9 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
                   <p className="text-xs text-[#525866]">
                     Per gli articoli della Bottega Tipica il pagamento viene completato online prima della conferma (non disponibile al ritiro).
                   </p>
-                  {activeProviders.length > 0 ? (
+                  {bottegaProviders.length > 0 ? (
                     <div className="space-y-1.5 rounded-lg border border-[#E4E5E7] bg-[#F7F7F5] p-3">
-                      {activeProviders.map((p) => (
+                      {bottegaProviders.map((p) => (
                         <label
                           key={p}
                           className="flex items-center gap-2.5 rounded-md border border-[#E4E5E7] bg-white px-3 py-2 text-xs text-[#141619] cursor-pointer"
@@ -1099,8 +1176,8 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
                           <input
                             type="radio"
                             name="bottega_payment_provider"
-                            checked={selectedProvider === p}
-                            onChange={() => setSelectedProvider(p)}
+                            checked={bottegaProvider === p}
+                            onChange={() => setBottegaProvider(p)}
                             className="h-3.5 w-3.5 text-[#991B1B]"
                           />
                           <span className="font-medium">{PROVIDER_LABELS[p]}</span>

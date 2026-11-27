@@ -1,14 +1,19 @@
 import type { DbClient } from './db-adapter';
 import {
   calculateBottegaSellingPrice,
+  createDropSyncOrder,
   DEFAULT_DROPSYNC_BASE_URL,
-  dropSyncFetch,
+  getDropSyncCategories,
   getDropSyncConfig,
+  getDropSyncProducts,
+  getDropSyncSuppliers,
+  listDropSyncOrders,
+  normalizeDropSyncTimestampToIso,
   sanitizeOptionalUrl,
-  type DropSyncChangeItem,
+  type DropSyncCategoryItem,
   type DropSyncEnv,
+  type DropSyncOrderResponse,
   type DropSyncProduct,
-  type DropSyncSourceItem,
 } from './dropsync-client';
 import type { NotificationEnv } from './notification-providers';
 import { sendRealEmail, sendRealSmsOrWhatsapp } from './notification-providers';
@@ -265,7 +270,8 @@ export async function getBottegaMenuItems(
 
   const result: MenuItem[] = [];
   for (const item of items) {
-    const itemVariants = variantsByItem.get(item.id) ?? [];
+    // I prodotti DropSync restano sempre 1 a 1 senza aggregazione varianti
+    const itemVariants = item.source === 'dropsync' ? [] : variantsByItem.get(item.id) ?? [];
     let itemStock = stockMap.get(`${item.id}::`) ?? { cesate: 0, garbagnate: 0, arese: 0 };
     if (itemVariants.length > 0) {
       // Somma disponibile totale su tutte le varianti per mostrare se c'è almeno 1 pezzo pronto in sede
@@ -290,18 +296,23 @@ export async function getBottegaMenuItems(
 
     if (publicOnly) {
       if (item.is_active !== 1) continue;
+      if (Number(item.is_orderable ?? 1) === 0) continue;
       if (item.missing_price === 1) continue;
-      if (item.has_variants === 1 && itemVariants.length === 0) continue;
+      if (item.source !== 'dropsync' && item.has_variants === 1 && itemVariants.length === 0) continue;
       if (enabledLocations.length === 0) continue;
       if (supplierStopped && totalLocalStock <= 0) continue;
     }
 
     result.push({
       ...item,
+      has_variants: item.source === 'dropsync' ? 0 : item.has_variants,
       supplier_price: publicOnly ? null : item.supplier_price,
+      price_net: publicOnly ? null : item.price_net ?? null,
       markup_pct: publicOnly ? null : item.markup_pct,
       official_price: publicOnly ? null : item.official_price,
       min_stock: Number(item.min_stock ?? 0),
+      is_orderable: Number(item.is_orderable ?? 1),
+      is_new: Number(item.is_new ?? 0),
       enabled_locations: enabledLocations,
       channel: BOTTEGA_CHANNEL,
       variants: itemVariants,
@@ -322,6 +333,7 @@ export function sanitizeBottegaCatalogForViewer(
   return items.map((item) => ({
     ...item,
     supplier_price: null,
+    price_net: null,
     markup_pct: null,
     official_price: null,
     variants: item.variants?.map((v) => ({
@@ -346,6 +358,21 @@ interface NormalizedImportProduct {
   availability: string;
   image_url: string | null;
   updated_at: string;
+  brand?: string | null;
+  ean_gtin?: string | null;
+  unit_measure?: string | null;
+  pack_quantity?: number | null;
+  format?: string | null;
+  category_slug?: string | null;
+  region?: string | null;
+  is_new?: boolean;
+  short_description?: string | null;
+  long_description?: string | null;
+  price_net?: number | null;
+  vat_rate?: number | null;
+  images?: string[] | null;
+  attributes?: Record<string, string | number | boolean | null> | null;
+  is_orderable?: boolean;
   variants: Array<{
     external_variant_id: string;
     sku: string | null;
@@ -378,11 +405,43 @@ async function upsertNormalizedBottegaCatalog(
     baseUrl?: string;
     cursor?: string | null;
     etag?: string | null;
+    categories?: DropSyncCategoryItem[];
   }
 ): Promise<BottegaSyncLogRow> {
   const now = nowIso();
   const baseUrl = options.baseUrl || DEFAULT_DROPSYNC_BASE_URL;
   const globalSettings = await getBottegaSettings(db);
+
+  // 0. Upsert master categories from DropSync (`GET /api/v1/categories`)
+  if (options.categories && options.categories.length > 0) {
+    for (const cat of options.categories) {
+      if (!cat?.id || !cat?.name) continue;
+      await db.run(
+        `INSERT INTO ds_categories (id, slug, name, parent_id, full_path, sort_order, is_active, products_count, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           slug = excluded.slug,
+           name = excluded.name,
+           parent_id = excluded.parent_id,
+           full_path = excluded.full_path,
+           sort_order = excluded.sort_order,
+           is_active = excluded.is_active,
+           products_count = excluded.products_count,
+           updated_at = excluded.updated_at`,
+        [
+          cat.id,
+          (cat.slug || slugifyStr(cat.name)).trim(),
+          cat.name.trim(),
+          cat.parent_id ?? null,
+          cat.full_path ?? null,
+          Number(cat.sort_order ?? 0),
+          cat.is_active === false ? 0 : 1,
+          Number(cat.products_count ?? 0),
+          now,
+        ]
+      );
+    }
+  }
 
   // 1. Upsert suppliers (ogni nuovo fornitore entra automaticamente con default +50%, Lunedì 13:00, Garbagnate)
   const existingSuppliers = await db.all<BottegaSupplierRow>('SELECT * FROM ds_suppliers');
@@ -456,24 +515,24 @@ async function upsertNormalizedBottegaCatalog(
     }
   }
 
-  // 2. Existing Bottega items & variants
+  // 2. Existing Bottega items (chiave univoca prodotto = sku, fallback external_id)
   const existingItems = await db.all<MenuItem>(
     "SELECT * FROM menu_items WHERE COALESCE(channel, 'point_forno') = ?",
     [BOTTEGA_CHANNEL]
   );
   const existingByExternalId = new Map<string, MenuItem>();
+  const existingBySku = new Map<string, MenuItem>();
   for (const it of existingItems) {
     if (it.external_id) existingByExternalId.set(it.external_id, it);
+    if (it.supplier_sku) existingBySku.set(it.supplier_sku, it);
   }
-
-  const existingVariants = await db.all<BottegaVariantRow>('SELECT * FROM ds_variants');
-  const variantByKey = new Map(existingVariants.map((v) => [`${v.menu_item_id}::${v.external_variant_id}`, v]));
 
   let addedCount = 0;
   let updatedCount = 0;
   let deactivatedCount = 0;
   let missingPriceCount = 0;
   const seenExternalIdsBySource = new Map<string, Set<string>>();
+  const writeOps: Array<() => Promise<unknown>> = [];
 
   for (let idx = 0; idx < products.length; idx += 1) {
     const p = products[idx];
@@ -492,88 +551,40 @@ async function upsertNormalizedBottegaCatalog(
     const safeImage = sanitizeOptionalUrl(p.image_url, baseUrl);
     const safeProductUrl = sanitizeOptionalUrl(p.product_url, baseUrl);
 
+    const prefixedImages: string[] = [];
+    if (safeImage) prefixedImages.push(safeImage);
+    if (Array.isArray(p.images)) {
+      for (const rawImgEntry of p.images) {
+        if (typeof rawImgEntry !== 'string') continue;
+        const safeGalleryUrl = sanitizeOptionalUrl(rawImgEntry, baseUrl);
+        if (safeGalleryUrl && !prefixedImages.includes(safeGalleryUrl)) {
+          prefixedImages.push(safeGalleryUrl);
+        }
+      }
+    }
+    const imagesJson = JSON.stringify(prefixedImages);
+    const attributesJson = p.attributes ? JSON.stringify(p.attributes) : '{}';
+
     if (!seenExternalIdsBySource.has(p.supplier_id)) {
       seenExternalIdsBySource.set(p.supplier_id, new Set());
     }
     seenExternalIdsBySource.get(p.supplier_id)!.add(p.external_id);
 
-    const existing = existingByExternalId.get(p.external_id);
-    const menuItemId = existing?.id || `ds__${slugifyStr(p.external_id)}`;
+    // Upsert primario per `sku`, fallback su `external_id`
+    const existing =
+      (p.sku ? existingBySku.get(p.sku) : undefined) ||
+      existingByExternalId.get(p.external_id);
+    const menuItemId = existing?.id || `ds__${slugifyStr(p.sku || p.external_id)}`;
 
-    // Evaluate variants first
-    let hasVariants = p.variants.length > 0 ? 1 : 0;
-    const validVariantPrices: number[] = [];
-
-    for (let vIdx = 0; vIdx < p.variants.length; vIdx += 1) {
-      const v = p.variants[vIdx];
-      if (v.supplier_price !== null && (!Number.isFinite(v.supplier_price) || v.supplier_price < 0 || v.supplier_price > 50000)) {
-        throw new AppError(`Prezzo variante non valido (${v.supplier_price}) su "${p.title} - ${v.title}".`, 400);
-      }
-      const existingVar = variantByKey.get(`${menuItemId}::${v.external_variant_id}`);
-      const varMode = existingVar?.pricing_mode === 'manual' ? 'manual' : 'markup_pct';
-      const varSafeImg = sanitizeOptionalUrl(v.image_url, baseUrl) || safeImage;
-      const computedPrice =
-        varMode === 'manual' && existingVar?.manual_price !== null && existingVar?.manual_price !== undefined
-          ? existingVar.manual_price
-          : v.supplier_price !== null
-          ? calculateBottegaSellingPrice(v.supplier_price, markupPct)
-          : 0;
-      const varActive = v.supplier_price !== null && computedPrice > 0 ? 1 : 0;
-      if (varActive === 1) validVariantPrices.push(computedPrice);
-
-      const varRowId = existingVar?.id || `${menuItemId}::${v.external_variant_id}`;
-      await db.run(
-        `INSERT INTO ds_variants
-          (id, menu_item_id, external_variant_id, sku, title, options_json, supplier_price, manual_price, pricing_mode, price, availability, supplier_stock_qty, image_url, sort_order, is_active, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(id) DO UPDATE SET
-          sku = excluded.sku,
-          title = excluded.title,
-          options_json = excluded.options_json,
-          supplier_price = excluded.supplier_price,
-          price = CASE WHEN ds_variants.pricing_mode = 'manual' AND ds_variants.manual_price IS NOT NULL THEN ds_variants.manual_price ELSE excluded.price END,
-          availability = excluded.availability,
-          supplier_stock_qty = excluded.supplier_stock_qty,
-          image_url = COALESCE(excluded.image_url, ds_variants.image_url),
-          sort_order = excluded.sort_order,
-          is_active = excluded.is_active,
-          updated_at = excluded.updated_at`,
-        [
-          varRowId,
-          menuItemId,
-          v.external_variant_id,
-          v.sku,
-          v.title.slice(0, 120),
-          JSON.stringify(v.options || {}),
-          v.supplier_price,
-          existingVar?.manual_price ?? null,
-          varMode,
-          computedPrice,
-          v.availability || 'in_stock',
-          v.supplier_stock_qty,
-          varSafeImg,
-          vIdx + 1,
-          varActive,
-          now,
-        ]
-      );
-    }
-
-    // If existing had variants and incremental update sent none, preserve variants flag
-    if (hasVariants === 0 && existing && existing.has_variants === 1 && options.triggerType !== 'manual') {
-      hasVariants = 1;
-    }
+    // I prodotti DropSync restano strictly 1 a 1 (nessuna aggregazione varianti/formati)
+    const hasVariants = 0;
 
     // Product pricing calculation (manual_price preservato al sync!)
     const itemPricingMode = existing?.pricing_mode === 'manual' ? 'manual' : 'markup_pct';
     let finalPrice = 0;
     let missingPrice = 0;
 
-    if (hasVariants === 1 && validVariantPrices.length > 0) {
-      finalPrice = Math.min(...validVariantPrices);
-    } else if (hasVariants === 1 && p.variants.length > 0 && validVariantPrices.length === 0 && p.supplier_price === null) {
-      missingPrice = 1;
-    } else if (itemPricingMode === 'manual' && existing) {
+    if (itemPricingMode === 'manual' && existing) {
       finalPrice = existing.price;
       missingPrice = p.supplier_price === null && existing.price <= 0 ? 1 : 0;
     } else if (p.supplier_price !== null) {
@@ -584,101 +595,223 @@ async function upsertNormalizedBottegaCatalog(
 
     if (missingPrice === 1) missingPriceCount += 1;
 
-    // Se l'articolo non ha prezzo valido resta nascosto in vetrina (is_active = 0);
+    const isOrderableFlag = p.is_orderable === false ? 0 : 1;
+
+    // Se `is_orderable === false` oppure manca prezzo valido -> disabilita l'acquisto su PizzOrto (is_active = 0);
     // se ha manual_override dall'admin (disattivato manualmente), rispettiamo is_active = 0.
     const nextIsActive =
-      missingPrice === 1
+      isOrderableFlag === 0 || missingPrice === 1
         ? 0
         : existing && existing.manual_override === 1 && existing.is_active === 0
         ? 0
         : 1;
 
-    const cSlug = slugifyStr(`${p.title}-${p.external_id}`);
+    const cSlug = slugifyStr(`${p.title}-${p.sku || p.external_id}`);
     const sourceCol = options.triggerType === 'manual_import' ? 'manual_bottega' : 'dropsync';
+    const nextBrand = p.brand ? p.brand.trim().slice(0, 120) : null;
+    const nextEan = p.ean_gtin ? p.ean_gtin.trim().slice(0, 64) : null;
+    const nextUnit = p.unit_measure ? p.unit_measure.trim().slice(0, 40) : null;
+    const nextPackQty =
+      typeof p.pack_quantity === 'number' && Number.isFinite(p.pack_quantity)
+        ? p.pack_quantity
+        : null;
+    const nextFormat = p.format ? p.format.trim().slice(0, 120) : null;
+    const nextCatSlug = p.category_slug ? p.category_slug.trim().slice(0, 120) : null;
+    const nextRegion = p.region ? p.region.trim().slice(0, 80) : null;
+    const nextIsNew = p.is_new ? 1 : 0;
+    const nextShortDesc = p.short_description ? p.short_description.trim().slice(0, 600) : null;
+    const nextLongDesc = p.long_description ? p.long_description.trim().slice(0, 4000) : null;
+    const nextPriceNet =
+      typeof p.price_net === 'number' && Number.isFinite(p.price_net) ? p.price_net : null;
+    const nextVatRate =
+      typeof p.vat_rate === 'number' && Number.isFinite(p.vat_rate) ? p.vat_rate : null;
+    const nextAvail =
+      isOrderableFlag === 0 ? 'out_of_stock' : p.availability || 'in_stock';
 
     if (!existing) {
-      await db.run(
-        `INSERT INTO menu_items
-          (id, name, category, description, price, official_price, canonical_slug, source, source_url, source_presence, owner_location_id, is_active, manual_override, sync_status, image_url, sort_order, last_seen_at, created_at, updated_at,
-           channel, external_id, supplier_id, supplier_name, supplier_sku, supplier_price, pricing_mode, markup_pct, supplier_availability, has_variants, missing_price, dropsync_updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '["cesate","garbagnate","arese"]', NULL, ?, 0, 'active', ?, ?, ?, ?, ?,
-                 ?, ?, ?, ?, ?, ?, 'markup_pct', ?, ?, ?, ?, ?)`,
-        [
-          menuItemId,
-          p.title.slice(0, 160),
-          p.category.slice(0, 80) || 'Bottega Tipica',
-          p.description.slice(0, 1200),
-          finalPrice,
-          finalPrice,
-          cSlug,
-          sourceCol,
-          safeProductUrl,
-          nextIsActive,
-          safeImage,
-          100 + idx,
-          now,
-          now,
-          now,
-          BOTTEGA_CHANNEL,
-          p.external_id,
-          p.supplier_id,
-          p.supplier_name,
-          p.sku,
-          p.supplier_price,
-          markupPct,
-          p.availability || 'in_stock',
-          hasVariants,
-          missingPrice,
-          p.updated_at || now,
-        ]
-      );
       addedCount += 1;
-    } else {
-      await db.run(
-        `UPDATE menu_items
-         SET name = ?, category = ?, description = ?,
-             price = CASE WHEN COALESCE(pricing_mode, 'markup_pct') = 'manual' THEN price ELSE ? END,
-             official_price = CASE WHEN COALESCE(pricing_mode, 'markup_pct') = 'manual' THEN official_price ELSE ? END,
-             source_url = COALESCE(?, source_url),
-             image_url = COALESCE(?, image_url),
-             is_active = ?,
-             sync_status = 'active',
-             supplier_id = ?,
-             supplier_name = ?,
-             supplier_sku = ?,
-             supplier_price = ?,
-             markup_pct = ?,
-             supplier_availability = ?,
-             has_variants = ?,
-             missing_price = ?,
-             dropsync_updated_at = ?,
-             last_seen_at = ?,
-             updated_at = ?
-         WHERE id = ?`,
-        [
-          p.title.slice(0, 160),
-          p.category.slice(0, 80) || 'Bottega Tipica',
-          p.description.slice(0, 1200),
-          finalPrice,
-          finalPrice,
-          safeProductUrl,
-          safeImage,
-          nextIsActive,
-          p.supplier_id,
-          p.supplier_name,
-          p.sku,
-          p.supplier_price,
-          markupPct,
-          p.availability || 'in_stock',
-          hasVariants,
-          missingPrice,
-          p.updated_at || now,
-          now,
-          now,
-          existing.id,
-        ]
+      writeOps.push(() =>
+        db.run(
+          `INSERT INTO menu_items
+            (id, name, category, description, price, official_price, canonical_slug, source, source_url, source_presence, owner_location_id, is_active, manual_override, sync_status, image_url, sort_order, last_seen_at, created_at, updated_at,
+             channel, external_id, supplier_id, supplier_name, supplier_sku, supplier_price, pricing_mode, markup_pct, supplier_availability, has_variants, missing_price, dropsync_updated_at,
+             brand, ean_gtin, unit_measure, pack_quantity, format, category_slug, region, is_new, short_description, long_description, price_net, vat_rate, images_json, attributes_json, is_orderable)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '["cesate","garbagnate","arese"]', NULL, ?, 0, 'active', ?, ?, ?, ?, ?,
+                   ?, ?, ?, ?, ?, ?, 'markup_pct', ?, ?, 0, ?, ?,
+                   ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            menuItemId,
+            p.title.slice(0, 160),
+            p.category.slice(0, 80) || 'Bottega Tipica',
+            p.description.slice(0, 1200),
+            finalPrice,
+            finalPrice,
+            cSlug,
+            sourceCol,
+            safeProductUrl,
+            nextIsActive,
+            safeImage,
+            100 + idx,
+            now,
+            now,
+            now,
+            BOTTEGA_CHANNEL,
+            p.external_id,
+            p.supplier_id,
+            p.supplier_name,
+            p.sku,
+            p.supplier_price,
+            markupPct,
+            nextAvail,
+            missingPrice,
+            p.updated_at || now,
+            nextBrand,
+            nextEan,
+            nextUnit,
+            nextPackQty,
+            nextFormat,
+            nextCatSlug,
+            nextRegion,
+            nextIsNew,
+            nextShortDesc,
+            nextLongDesc,
+            nextPriceNet,
+            nextVatRate,
+            imagesJson,
+            attributesJson,
+            isOrderableFlag,
+          ]
+        )
       );
-      updatedCount += 1;
+    } else {
+      const nextName = p.title.slice(0, 160);
+      const nextCat = p.category.slice(0, 80) || 'Bottega Tipica';
+      const nextDesc = p.description.slice(0, 1200);
+      const nextUpdatedAt = p.updated_at || now;
+      const effectivePrice =
+        existing.pricing_mode === 'manual' ? existing.price : finalPrice;
+      const effectiveImg = safeImage || existing.image_url || null;
+      const unchanged =
+        existing.external_id === p.external_id &&
+        existing.name === nextName &&
+        existing.category === nextCat &&
+        existing.description === nextDesc &&
+        existing.price === effectivePrice &&
+        existing.is_active === nextIsActive &&
+        Number(existing.is_orderable ?? 1) === isOrderableFlag &&
+        existing.sync_status === 'active' &&
+        existing.supplier_id === p.supplier_id &&
+        existing.supplier_name === p.supplier_name &&
+        (existing.supplier_sku ?? null) === (p.sku ?? null) &&
+        (existing.supplier_price ?? null) === (p.supplier_price ?? null) &&
+        (existing.price_net ?? null) === nextPriceNet &&
+        (existing.vat_rate ?? null) === nextVatRate &&
+        Number(existing.markup_pct ?? 50) === Number(markupPct) &&
+        (existing.supplier_availability ?? 'in_stock') === nextAvail &&
+        Number(existing.has_variants ?? 0) === hasVariants &&
+        Number(existing.missing_price ?? 0) === missingPrice &&
+        (existing.image_url ?? null) === effectiveImg &&
+        (existing.images_json ?? '[]') === imagesJson &&
+        (existing.brand ?? null) === nextBrand &&
+        (existing.ean_gtin ?? null) === nextEan &&
+        (existing.unit_measure ?? null) === nextUnit &&
+        (existing.pack_quantity ?? null) === nextPackQty &&
+        (existing.format ?? null) === nextFormat &&
+        (existing.category_slug ?? null) === nextCatSlug &&
+        (existing.region ?? null) === nextRegion &&
+        Number(existing.is_new ?? 0) === nextIsNew &&
+        (existing.short_description ?? null) === nextShortDesc &&
+        (existing.long_description ?? null) === nextLongDesc &&
+        (existing.attributes_json ?? '{}') === attributesJson &&
+        (existing.dropsync_updated_at ?? null) === nextUpdatedAt;
+
+      if (!unchanged) {
+        updatedCount += 1;
+        if (existing.is_active === 1 && nextIsActive === 0) {
+          deactivatedCount += 1;
+        }
+        const hadLegacyVariants = Number(existing.has_variants ?? 0) === 1;
+        writeOps.push(async () => {
+          if (hadLegacyVariants) {
+            await db.run('DELETE FROM ds_variants WHERE menu_item_id = ?', [existing.id]);
+          }
+          await db.run(
+            `UPDATE menu_items
+             SET external_id = ?,
+                 name = ?, category = ?, description = ?,
+                 price = CASE WHEN COALESCE(pricing_mode, 'markup_pct') = 'manual' THEN price ELSE ? END,
+                 official_price = CASE WHEN COALESCE(pricing_mode, 'markup_pct') = 'manual' THEN official_price ELSE ? END,
+                 source_url = COALESCE(?, source_url),
+                 image_url = COALESCE(?, image_url),
+                 is_active = ?,
+                 sync_status = 'active',
+                 supplier_id = ?,
+                 supplier_name = ?,
+                 supplier_sku = ?,
+                 supplier_price = ?,
+                 markup_pct = ?,
+                 supplier_availability = ?,
+                 has_variants = 0,
+                 missing_price = ?,
+                 dropsync_updated_at = ?,
+                 brand = ?,
+                 ean_gtin = ?,
+                 unit_measure = ?,
+                 pack_quantity = ?,
+                 format = ?,
+                 category_slug = ?,
+                 region = ?,
+                 is_new = ?,
+                 short_description = ?,
+                 long_description = ?,
+                 price_net = ?,
+                 vat_rate = ?,
+                 images_json = ?,
+                 attributes_json = ?,
+                 is_orderable = ?,
+                 last_seen_at = ?,
+                 updated_at = ?
+             WHERE id = ?`,
+            [
+              p.external_id,
+              nextName,
+              nextCat,
+              nextDesc,
+              finalPrice,
+              finalPrice,
+              safeProductUrl,
+              safeImage,
+              nextIsActive,
+              p.supplier_id,
+              p.supplier_name,
+              p.sku,
+              p.supplier_price,
+              markupPct,
+              nextAvail,
+              missingPrice,
+              nextUpdatedAt,
+              nextBrand,
+              nextEan,
+              nextUnit,
+              nextPackQty,
+              nextFormat,
+              nextCatSlug,
+              nextRegion,
+              nextIsNew,
+              nextShortDesc,
+              nextLongDesc,
+              nextPriceNet,
+              nextVatRate,
+              imagesJson,
+              attributesJson,
+              isOrderableFlag,
+              now,
+              now,
+              existing.id,
+            ]
+          );
+        });
+      }
     }
   }
 
@@ -692,16 +825,22 @@ async function upsertNormalizedBottegaCatalog(
       const seenForSource = seenExternalIdsBySource.get(existing.supplier_id);
       if (!seenForSource || !seenForSource.has(existing.external_id)) {
         if (existing.supplier_availability !== 'removed_from_source' || existing.sync_status !== 'removed_from_source') {
-          await db.run(
-            `UPDATE menu_items
-             SET sync_status = 'removed_from_source', supplier_availability = 'removed_from_source', updated_at = ?
-             WHERE id = ?`,
-            [now, existing.id]
-          );
           deactivatedCount += 1;
+          writeOps.push(() =>
+            db.run(
+              `UPDATE menu_items
+               SET sync_status = 'removed_from_source', supplier_availability = 'removed_from_source', updated_at = ?
+               WHERE id = ?`,
+              [now, existing.id]
+            )
+          );
         }
       }
     }
+  }
+
+  for (let i = 0; i < writeOps.length; i += 15) {
+    await Promise.all(writeOps.slice(i, i + 15).map((fn) => fn()));
   }
 
   await db.run(
@@ -760,6 +899,36 @@ async function upsertNormalizedBottegaCatalog(
   return logRow;
 }
 
+function formatDropSyncCategory(raw: string | null | undefined): string {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) return 'Bottega Tipica';
+  const parts = trimmed.split('/').map((p) => p.trim()).filter(Boolean);
+  return parts.length > 1 ? parts[parts.length - 1] : trimmed;
+}
+
+function formatDropSyncDescription(
+  longDesc: string | null | undefined,
+  shortDesc: string | null | undefined,
+  format: string | null | undefined,
+  region: string | null | undefined
+): string {
+  const clean = (val: string | null | undefined) =>
+    (val || '')
+      .trim()
+      .replace(/^Descrizione(?=[^\s:])/i, '')
+      .trim();
+  const base = clean(longDesc) || clean(shortDesc) || '';
+  const extras: string[] = [];
+  if (format && format.trim() && !base.toLowerCase().includes(format.trim().toLowerCase())) {
+    extras.push(`Formato: ${format.trim()}`);
+  }
+  if (region && region.trim() && !base.toLowerCase().includes(region.trim().toLowerCase())) {
+    extras.push(`Origine: ${region.trim()}`);
+  }
+  if (extras.length === 0) return base;
+  return base ? `${base} (${extras.join(' · ')})` : extras.join(' · ');
+}
+
 export async function syncBottegaFromDropSync(
   db: DbClient,
   env: DropSyncEnv,
@@ -773,234 +942,158 @@ export async function syncBottegaFromDropSync(
   const now = nowIso();
 
   try {
-    // 1. Fetch active sources from DropSync Engine (ogni nuovo fornitore entra automaticamente)
-    const srcResp = await dropSyncFetch<{ items: DropSyncSourceItem[] }>(env, '/sources');
-    const remoteSources = (srcResp.data?.items || []).filter(
-      (s) => s && s.id && (s.status === 'active' || !s.status)
-    );
-    const sourceById = new Map(remoteSources.map((s) => [s.id, s]));
+    // 1. Recupera categorie master e fornitori abilitati per il tenant PizzOrto
+    const [remoteCategories, remoteSuppliersRaw] = await Promise.all([
+      getDropSyncCategories(env).catch(() => [] as DropSyncCategoryItem[]),
+      getDropSyncSuppliers(env),
+    ]);
+    const remoteSuppliers = remoteSuppliersRaw.filter((s) => Boolean(s && s.id));
+    const supplierById = new Map(remoteSuppliers.map((s) => [s.id, s]));
 
     const settingsRows = await db.all<{ key: string; value: string }>(
-      "SELECT key, value FROM settings WHERE key IN ('ds_last_cursor', 'ds_last_etag')"
+      "SELECT key, value FROM settings WHERE key IN ('ds_last_cursor')"
     );
-    const settingsMap = new Map(settingsRows.map((r) => [r.key, r.value]));
-    const lastCursor = settingsMap.get('ds_last_cursor') || '';
-    const lastEtag = settingsMap.get('ds_last_etag') || '';
+    const lastCursorRaw = settingsRows.find((r) => r.key === 'ds_last_cursor')?.value || '';
+    const lastCursor = lastCursorRaw.trim()
+      ? normalizeDropSyncTimestampToIso(lastCursorRaw)
+      : '';
 
     const forceFull = options?.fullReconcile === true || !lastCursor;
 
-    // 2. Try lightweight delta `/products/changes` first during incremental cron
-    if (!forceFull && lastCursor) {
-      const chResp = await dropSyncFetch<{
-        since: string;
-        count: number;
-        items: DropSyncChangeItem[];
-      }>(env, `/products/changes?since=${encodeURIComponent(lastCursor)}`, lastEtag);
-
-      if (chResp.status === 304) {
-        const logRow: BottegaSyncLogRow = {
-          id: `dssync_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-          ran_at: now,
-          trigger_type: triggerType,
-          sources_count: remoteSources.length,
-          added_count: 0,
-          updated_count: 0,
-          deactivated_count: 0,
-          missing_price_count: 0,
-          status: 'success',
-          error_message: null,
-          details_json: JSON.stringify({ not_modified_304: true, cursor: lastCursor }),
-        };
-        await db.run(
-          `INSERT INTO ds_sync_logs (id, ran_at, trigger_type, sources_count, added_count, updated_count, deactivated_count, missing_price_count, status, error_message, details_json)
-           VALUES (?, ?, ?, ?, 0, 0, 0, 0, 'success', NULL, ?)`,
-          [logRow.id, logRow.ran_at, logRow.trigger_type, logRow.sources_count, logRow.details_json]
-        );
-        await db.run('INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES (?, ?, ?)', [
-          'ds_last_sync_at',
-          now,
-          now,
-        ]);
-        return logRow;
-      }
-
-      if (chResp.data && chResp.data.count < 200) {
-        // Applica update rapidi prezzi/disponibilità sui prodotti già esistenti + fetch dettagli solo se serve
-        let maxUpdated = lastCursor;
-        let updatedCount = 0;
-        const supSettings = await db.all<BottegaSupplierRow>('SELECT * FROM ds_suppliers');
-        const supMap = new Map(supSettings.map((s) => [s.id, s]));
-
-        for (const ch of chResp.data.items || []) {
-          const existing = await db.first<MenuItem>(
-            "SELECT * FROM menu_items WHERE COALESCE(channel, 'point_forno') = ? AND external_id = ?",
-            [BOTTEGA_CHANNEL, ch.id]
-          );
-          if (!existing) continue;
-          const supRow = supMap.get(ch.source_id);
-          if (supRow && supRow.is_active === 0) continue;
-          const supMarkup = supRow?.default_markup_pct ?? 50;
-          const supPrice = ch.pricing?.price ?? null;
-          const nextPrice =
-            existing.pricing_mode === 'manual'
-              ? existing.price
-              : supPrice !== null
-              ? calculateBottegaSellingPrice(supPrice, supMarkup)
-              : existing.price;
-
-          await db.run(
-            `UPDATE menu_items
-             SET supplier_price = ?,
-                 price = ?,
-                 official_price = ?,
-                 supplier_availability = COALESCE(?, supplier_availability),
-                 missing_price = ?,
-                 dropsync_updated_at = ?,
-                 updated_at = ?
-             WHERE id = ?`,
-            [
-              supPrice,
-              nextPrice,
-              nextPrice,
-              ch.availability || null,
-              supPrice === null && existing.has_variants !== 1 ? 1 : 0,
-              ch.updated_at || now,
-              now,
-              existing.id,
-            ]
-          );
-          updatedCount += 1;
-          if (ch.updated_at && ch.updated_at > maxUpdated) maxUpdated = ch.updated_at;
-        }
-
-        await db.run(
-          `INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES (?, ?, ?), (?, ?, ?), (?, ?, ?)`,
-          [
-            'ds_last_sync_at',
-            now,
-            now,
-            'ds_last_cursor',
-            maxUpdated,
-            now,
-            'ds_last_etag',
-            chResp.etag || '',
-            now,
-          ]
-        );
-
-        const logRow: BottegaSyncLogRow = {
-          id: `dssync_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-          ran_at: now,
-          trigger_type: triggerType,
-          sources_count: remoteSources.length,
-          added_count: 0,
-          updated_count: updatedCount,
-          deactivated_count: 0,
-          missing_price_count: 0,
-          status: 'success',
-          error_message: null,
-          details_json: JSON.stringify({ delta_changes: chResp.data.count, cursor: maxUpdated }),
-        };
-        await db.run(
-          `INSERT INTO ds_sync_logs (id, ran_at, trigger_type, sources_count, added_count, updated_count, deactivated_count, missing_price_count, status, error_message, details_json)
-           VALUES (?, ?, ?, ?, 0, ?, 0, 0, 'success', NULL, ?)`,
-          [logRow.id, logRow.ran_at, logRow.trigger_type, logRow.sources_count, updatedCount, logRow.details_json]
-        );
-        return logRow;
-      }
-    }
-
-    // 3. Full paginated scan `GET /api/v1/products?limit=500&offset=...`
+    // 2. Recupero paginato prodotti (`GET /api/v1/products?page=1&limit=200[&updated_since=...]`)
+    // Nota: NON filtriamo mai per `is_orderable=true` così intercettiamo subito gli articoli passati a false.
     const allNormalized: NormalizedImportProduct[] = [];
-    const limit = 500;
-    let offset = 0;
-    let hasMore = true;
-    let maxCursor = now;
+    const limit = 200;
+    let page = 1;
+    let totalFetched = 0;
+    let maxCursor = lastCursor || '';
 
-    while (hasMore) {
-      const qs = new URLSearchParams({
-        limit: String(limit),
-        offset: String(offset),
+    while (true) {
+      const pageData = await getDropSyncProducts(env, {
+        page,
+        limit,
+        updated_since: !forceFull && lastCursor ? lastCursor : null,
       });
-      const pageResp = await dropSyncFetch<{
-        pagination: { total: number; limit: number; offset: number; has_more: boolean };
-        items: DropSyncProduct[];
-      }>(env, `/products?${qs.toString()}`);
+      const total = Number(pageData.total ?? 0);
+      const items: DropSyncProduct[] = pageData.items || [];
 
-      const items = pageResp.data?.items || [];
       for (const item of items) {
-        const srcMeta = sourceById.get(item.source?.id);
-        const primaryMedia =
-          (item.media || []).find((m) => m.is_primary) || (item.media || [])[0];
-        const rawImg =
-          primaryMedia?.webp_url || primaryMedia?.thumb_webp_url || primaryMedia?.original_url || null;
+        if (!item || (!item.sku && !item.id) || !item.title) continue;
+        const supMeta = supplierById.get(item.supplier_id);
+        const rawImg = item.primary_image || item.images?.[0] || null;
+        const updatedIso = normalizeDropSyncTimestampToIso(item.updated_at, now);
 
-        if (item.updated_at && (!maxCursor || item.updated_at > maxCursor)) {
-          maxCursor = item.updated_at;
+        if (!maxCursor || updatedIso > maxCursor) {
+          maxCursor = updatedIso;
         }
+
+        const supName = (
+          supMeta?.trade_name ||
+          supMeta?.business_name ||
+          item.supplier_name ||
+          item.brand ||
+          'Fornitore DropSync'
+        ).trim();
+        const supDomain =
+          [supMeta?.sku_prefix, supMeta?.region || item.region].filter(Boolean).join(' · ') ||
+          supMeta?.code ||
+          item.supplier_code ||
+          '';
+
+        const priceGross =
+          typeof item.price_gross === 'number' && Number.isFinite(item.price_gross)
+            ? item.price_gross
+            : null;
+        const priceNet =
+          typeof item.price_net === 'number' && Number.isFinite(item.price_net)
+            ? item.price_net
+            : null;
+        const vatRate =
+          typeof item.vat_rate === 'number' && Number.isFinite(item.vat_rate)
+            ? item.vat_rate
+            : null;
+        const isOrderable = item.is_orderable !== false;
+        const availability = !isOrderable
+          ? 'out_of_stock'
+          : (item.availability_status || 'in_stock').trim() || 'in_stock';
 
         allNormalized.push({
-          external_id: item.id,
-          supplier_id: item.source?.id || 'src_unknown',
-          supplier_name: srcMeta?.name || item.core?.brand || item.source?.domain || 'Fornitore DropSync',
-          supplier_domain: srcMeta?.domain || item.source?.domain || '',
-          product_url: item.source?.product_url || null,
-          sku: item.core?.sku || null,
-          title: item.core?.title || 'Articolo senza titolo',
-          category: item.core?.categories?.[0] || 'Bottega Tipica',
-          description:
-            item.descriptions?.ai_enriched_text ||
-            item.descriptions?.short_description ||
-            item.descriptions?.clean_text ||
-            '',
-          supplier_price:
-            item.pricing?.price === null || item.pricing?.price === undefined
-              ? null
-              : Number(item.pricing.price),
-          availability: item.core?.availability || 'in_stock',
+          external_id: (item.sku || item.id).trim(),
+          supplier_id: item.supplier_id || 'sup_unknown',
+          supplier_name: supName,
+          supplier_domain: supDomain,
+          product_url: null,
+          sku: item.sku ? item.sku.trim() : null,
+          title: item.title.trim(),
+          category: formatDropSyncCategory(item.category),
+          description: formatDropSyncDescription(
+            item.long_description,
+            item.short_description,
+            item.format,
+            item.region
+          ),
+          supplier_price: priceGross,
+          price_net: priceNet,
+          vat_rate: vatRate,
+          availability,
+          is_orderable: isOrderable,
           image_url: rawImg,
-          updated_at: item.updated_at || now,
-          variants: (item.variants || []).map((v) => ({
-            external_variant_id: v.variant_id,
-            sku: v.sku || null,
-            title: v.title,
-            options: v.options || {},
-            supplier_price:
-              v.price === null || v.price === undefined ? null : Number(v.price),
-            availability: v.availability || item.core?.availability || 'in_stock',
-            supplier_stock_qty: v.stock_quantity ?? null,
-            image_url: v.image_webp_url || null,
-          })),
+          images: Array.isArray(item.images) ? item.images : rawImg ? [rawImg] : [],
+          brand: item.brand ?? null,
+          ean_gtin: item.ean_gtin ?? null,
+          unit_measure: item.unit_measure ?? null,
+          pack_quantity: item.pack_quantity ?? null,
+          format: item.format ?? null,
+          category_slug: item.category_slug ?? null,
+          region: item.region ?? null,
+          is_new: Boolean(item.is_new),
+          short_description: item.short_description ?? null,
+          long_description: item.long_description ?? null,
+          attributes: item.attributes ?? null,
+          updated_at: updatedIso,
+          variants: [],
         });
       }
 
-      hasMore = Boolean(pageResp.data?.pagination?.has_more);
-      offset += limit;
-      if (offset > 20000) break;
+      totalFetched += items.length;
+      if (items.length === 0 || items.length < limit || (total > 0 && totalFetched >= total)) {
+        break;
+      }
+      page += 1;
+      if (page > 100) break;
     }
 
     const existingSupRows = await db.all<BottegaSupplierRow>('SELECT * FROM ds_suppliers');
     const existingSupMap = new Map(existingSupRows.map((s) => [s.id, s]));
-    const activeReconcileIds = remoteSources
-      .filter((s) => existingSupMap.get(s.id)?.is_active !== 0)
-      .map((s) => s.id);
+    const activeReconcileIds = forceFull
+      ? remoteSuppliers
+          .filter((s) => existingSupMap.get(s.id)?.is_active !== 0)
+          .map((s) => s.id)
+      : undefined;
 
-    const mappedSources = remoteSources.map((s) => ({
-      id: s.id,
-      name: s.name,
-      domain: s.domain,
-      base_url: s.base_url,
-      strategy: s.strategy,
-      is_active: s.status === 'active' ? 1 : 0,
-      product_count: s.product_count,
-      last_synced_at: s.last_synced_at,
-    }));
+    const mappedSources = remoteSuppliers.map((s) => {
+      const domainLabel =
+        [s.sku_prefix, s.region].filter(Boolean).join(' · ') || s.code || 'dropsync';
+      return {
+        id: s.id,
+        name: (s.trade_name || s.business_name || s.code || 'Fornitore DropSync').trim(),
+        domain: domainLabel,
+        base_url: s.code || '',
+        strategy: 'dropsync_api',
+        is_active: 1,
+        product_count: Number(s.products_count ?? 0),
+        last_synced_at: s.last_synced_at ? normalizeDropSyncTimestampToIso(s.last_synced_at, now) : null,
+      };
+    });
+
+    const nextCursor = maxCursor || now;
 
     return upsertNormalizedBottegaCatalog(db, allNormalized, mappedSources, {
       triggerType,
       reconcileSourceIds: activeReconcileIds,
       baseUrl: cfg.baseUrl,
-      cursor: maxCursor,
+      cursor: nextCursor,
+      categories: remoteCategories,
     });
   } catch (err) {
     const errMsg = err instanceof Error ? err.message : String(err);
@@ -1044,7 +1137,7 @@ export async function importBottegaManualFallback(
     );
   }
 
-  const defaultSupName = (input.supplier_name || '').trim() || 'Macchia del Barone';
+  const defaultSupName = (input.supplier_name || '').trim() || 'Bottega DropSync';
   const defaultSupId = `manual_${slugifyStr(defaultSupName)}`;
   const now = nowIso();
   const normalized: NormalizedImportProduct[] = [];
@@ -1165,53 +1258,59 @@ export async function importBottegaManualFallback(
         throw new AppError('Elemento JSON articolo non valido.', 400);
       }
       const obj = raw as Record<string, unknown>;
-      // Supporta sia formato DropSync v1 che formato piatto semplice
+      // Supporta sia formato legacy annidato (core) sia nuovo formato piatto DropSync v1 / semplice
       if (obj.core && typeof obj.core === 'object') {
-        const ds = obj as unknown as DropSyncProduct;
+        const core = obj.core as Record<string, unknown>;
+        const source = (obj.source && typeof obj.source === 'object' ? obj.source : {}) as Record<string, unknown>;
+        const descriptions = (obj.descriptions && typeof obj.descriptions === 'object' ? obj.descriptions : {}) as Record<string, unknown>;
+        const pricing = (obj.pricing && typeof obj.pricing === 'object' ? obj.pricing : {}) as Record<string, unknown>;
+        const media = Array.isArray(obj.media) ? (obj.media as Array<Record<string, unknown>>) : [];
+        const primaryMedia = media.find((m) => Boolean(m?.is_primary)) || media[0];
         const primaryImg =
-          ds.media?.find((m) => m.is_primary)?.webp_url ||
-          ds.media?.[0]?.webp_url ||
-          ds.media?.[0]?.original_url ||
+          (typeof primaryMedia?.webp_url === 'string' && primaryMedia.webp_url) ||
+          (typeof primaryMedia?.original_url === 'string' && primaryMedia.original_url) ||
           null;
-        const supName = ds.core.brand || ds.source?.domain || defaultSupName;
-        const supId = ds.source?.id || `manual_${slugifyStr(supName)}`;
+        const supName = String(core.brand || source.domain || defaultSupName);
+        const supId = String(source.id || `manual_${slugifyStr(supName)}`);
+        const title = String(core.title || '').trim();
+        if (!title) throw new AppError('Campo core.title mancante su un articolo JSON.', 400);
+        const cats = Array.isArray(core.categories) ? core.categories : [];
+        const rawVariants = Array.isArray(obj.variants) ? (obj.variants as Array<Record<string, unknown>>) : [];
         normalized.push({
-          external_id: ds.id || `${supId}__${slugifyStr(ds.core.title)}`,
+          external_id: String(obj.id || `${supId}__${slugifyStr(title)}`),
           supplier_id: supId,
           supplier_name: supName,
-          supplier_domain: ds.source?.domain || '',
-          product_url: ds.source?.product_url || null,
-          sku: ds.core.sku || null,
-          title: ds.core.title,
-          category: ds.core.categories?.[0] || 'Bottega Tipica',
-          description:
-            ds.descriptions?.ai_enriched_text ||
-            ds.descriptions?.short_description ||
-            ds.descriptions?.clean_text ||
-            '',
+          supplier_domain: String(source.domain || ''),
+          product_url: typeof source.product_url === 'string' ? source.product_url : null,
+          sku: typeof core.sku === 'string' ? core.sku : null,
+          title,
+          category: String(cats[0] || 'Bottega Tipica'),
+          description: String(
+            descriptions.ai_enriched_text ||
+              descriptions.short_description ||
+              descriptions.clean_text ||
+              ''
+          ),
           supplier_price:
-            ds.pricing?.price === null || ds.pricing?.price === undefined
-              ? null
-              : Number(ds.pricing.price),
-          availability: ds.core.availability || 'in_stock',
+            pricing.price === null || pricing.price === undefined ? null : Number(pricing.price),
+          availability: String(core.availability || 'in_stock'),
           image_url: primaryImg,
-          updated_at: ds.updated_at || now,
-          variants: (ds.variants || []).map((v) => ({
-            external_variant_id: v.variant_id,
-            sku: v.sku || null,
-            title: v.title,
-            options: v.options || {},
-            supplier_price:
-              v.price === null || v.price === undefined ? null : Number(v.price),
-            availability: v.availability || ds.core.availability || 'in_stock',
-            supplier_stock_qty: v.stock_quantity ?? null,
-            image_url: v.image_webp_url || null,
+          updated_at: typeof obj.updated_at === 'string' ? obj.updated_at : now,
+          variants: rawVariants.map((v, vi) => ({
+            external_variant_id: String(v.variant_id || v.id || `var_${vi + 1}`),
+            sku: typeof v.sku === 'string' ? v.sku : null,
+            title: String(v.title || `Variante ${vi + 1}`),
+            options: (v.options as Record<string, string>) || {},
+            supplier_price: v.price === null || v.price === undefined ? null : Number(v.price),
+            availability: String(v.availability || core.availability || 'in_stock'),
+            supplier_stock_qty: typeof v.stock_quantity === 'number' ? v.stock_quantity : null,
+            image_url: typeof v.image_webp_url === 'string' ? v.image_webp_url : null,
           })),
         });
       } else {
         const title = String(obj.title || obj.name || '').trim();
         if (!title) throw new AppError('Campo title/name mancante su un articolo JSON.', 400);
-        const rawPrice = obj.supplier_price ?? obj.price;
+        const rawPrice = obj.price_gross ?? obj.supplier_price ?? obj.price ?? obj.price_net;
         const supPrice =
           rawPrice === null || rawPrice === undefined || rawPrice === ''
             ? null
@@ -1223,6 +1322,14 @@ export async function importBottegaManualFallback(
         const supId = String(obj.supplier_id || `manual_${slugifyStr(supName)}`);
         const extId = String(obj.id || obj.external_id || `${supId}__${slugifyStr(title)}`);
         const rawVariants = Array.isArray(obj.variants) ? obj.variants : [];
+        const isOrderable = obj.is_orderable === false ? false : true;
+        const availability = !isOrderable
+          ? 'out_of_stock'
+          : String(obj.availability_status || obj.availability || 'in_stock');
+        const imgRaw =
+          (typeof obj.primary_image === 'string' && obj.primary_image) ||
+          (typeof obj.image_url === 'string' && obj.image_url) ||
+          null;
         normalized.push({
           external_id: extId,
           supplier_id: supId,
@@ -1234,12 +1341,12 @@ export async function importBottegaManualFallback(
           category: String(obj.category || 'Bottega Tipica'),
           description: String(obj.description || ''),
           supplier_price: supPrice,
-          availability: String(obj.availability || 'in_stock'),
-          image_url: typeof obj.image_url === 'string' ? obj.image_url : null,
-          updated_at: now,
+          availability,
+          image_url: imgRaw,
+          updated_at: typeof obj.updated_at === 'string' ? obj.updated_at : now,
           variants: rawVariants.map((rv: unknown, vi: number) => {
             const v = rv as Record<string, unknown>;
-            const vp = v.supplier_price ?? v.price;
+            const vp = v.price_gross ?? v.supplier_price ?? v.price;
             return {
               external_variant_id: String(v.variant_id || v.id || `var_${vi + 1}`),
               sku: typeof v.sku === 'string' ? v.sku : null,
@@ -1371,6 +1478,17 @@ export async function updateBottegaProductPricing(
         throw new AppError('Inserisci un prezzo manuale valido (> 0 €).', 400);
       }
       const rounded = Math.round(parsed * 100) / 100;
+      if (
+        item.source === 'dropsync' &&
+        item.supplier_price !== null &&
+        item.supplier_price !== undefined &&
+        rounded < item.supplier_price
+      ) {
+        throw new AppError(
+          `Il prezzo di vendita (${rounded.toFixed(2)} €) non può essere inferiore al costo DropSync (${Number(item.supplier_price).toFixed(2)} €).`,
+          400
+        );
+      }
       await db.run(
         `UPDATE menu_items
          SET pricing_mode = 'manual', price = ?, official_price = ?, missing_price = 0, is_active = COALESCE(?, 1), manual_override = 1, updated_at = ?
@@ -1754,8 +1872,11 @@ export async function createBottegaOrder(
       throw new AppError('Quantità prodotto non valida (1–200).', 400);
     }
     const product = itemById.get(reqItem.menu_item_id.trim());
-    if (!product || product.is_active !== 1 || product.missing_price === 1) {
-      throw new AppError('Prodotto Bottega non disponibile o privo di prezzo.', 400);
+    if (!product || product.is_active !== 1 || Number(product.is_orderable ?? 1) === 0 || product.missing_price === 1) {
+      throw new AppError(
+        product ? `"${product.name}" non è attualmente ordinabile.` : 'Prodotto Bottega non disponibile o privo di prezzo.',
+        400
+      );
     }
     const allowedLocations = product.enabled_locations ?? LOCATION_LIST;
     if (allowedLocations.length === 0) {
@@ -2449,7 +2570,7 @@ export async function updateBottegaLogisticsStatus(
        WHERE fulfillment_type = 'weekly_batch'
          AND batch_week = ?
          AND COALESCE(logistics_status, 'pending') = 'pending'
-         AND order_id IN (SELECT id FROM orders WHERE channel = ? AND payment_status = 'paid' AND status != 'cancelled')`,
+         AND order_id IN (SELECT id FROM orders WHERE channel = ? AND payment_status IN ('paid', 'partially_refunded') AND status != 'cancelled')`,
       [batchWeek, BOTTEGA_CHANNEL]
     );
     const resReqs = await db.run(
@@ -2616,7 +2737,11 @@ export async function updateBottegaLogisticsStatus(
     }
   }
 
-  if (input.action !== 'cancelled' && parentOrder.payment_status !== 'paid') {
+  if (
+    input.action !== 'cancelled' &&
+    parentOrder.payment_status !== 'paid' &&
+    parentOrder.payment_status !== 'partially_refunded'
+  ) {
     throw new AppError(
       `Ordine ${parentOrder.order_code} non ancora saldato online: attendere conferma pagamento.`,
       400
@@ -2850,11 +2975,22 @@ export async function getBottegaAdminOverview(
     };
   });
 
-  const orders = enrichedOrders.filter((o) => o.payment_status === 'paid' || o.status === 'cancelled');
-  const unpaidPendingOrders =
-    isStaff || isWarehouse
-      ? []
-      : enrichedOrders.filter((o) => o.status !== 'cancelled' && o.payment_status !== 'paid');
+  const orders = enrichedOrders.filter(
+    (o) =>
+      o.payment_status === 'paid' ||
+      o.payment_status === 'partially_refunded' ||
+      o.payment_status === 'refunded' ||
+      o.status === 'cancelled'
+  );
+  const unpaidPendingOrders = isWarehouse
+    ? []
+    : enrichedOrders.filter(
+        (o) =>
+          o.status !== 'cancelled' &&
+          o.payment_status !== 'paid' &&
+          o.payment_status !== 'partially_refunded' &&
+          o.payment_status !== 'refunded'
+      );
 
   // Richieste scorta Point
   const rawReqs =
@@ -2903,7 +3039,7 @@ export async function getBottegaAdminOverview(
          FROM order_items oi
          INNER JOIN orders o ON o.id = oi.order_id
          WHERE o.channel = ?
-           AND o.payment_status = 'paid'
+           AND o.payment_status IN ('paid', 'partially_refunded')
            AND o.status != 'cancelled'
            AND oi.fulfillment_type = 'weekly_batch'
            AND oi.batch_week = ?
@@ -3218,4 +3354,554 @@ export async function exportBottegaBatchCsv(
       : `packing-list-bottega-${overview.selected_batch_week}.csv`,
     csv: rows.join('\n'),
   };
+}
+
+export interface DropSyncBatchSubmitResult {
+  batch_week: string;
+  external_order_ref: string;
+  submitted_items_count: number;
+  skipped_items: Array<{ item_name: string; reason: string }>;
+  dropsync_order: DropSyncOrderResponse;
+}
+
+export interface DropSyncDailyDispatchSummary {
+  configured: boolean;
+  dispatched_orders: number;
+  dispatched_point_requests: number;
+  skipped_already_sent: number;
+  errors: string[];
+  details: Array<{
+    ref: string;
+    type: 'order' | 'point_request';
+    dropsync_order_id: string | null;
+    items_count: number;
+    status: 'sent' | 'failed';
+    error?: string;
+  }>;
+}
+
+export interface BottegaDailyEmailDigest {
+  paid_today_count: number;
+  unpaid_pending_count: number;
+  batch_week: string;
+  batch_items_count: number;
+  section_text: string;
+}
+
+export async function submitBottegaBatchToDropSync(
+  db: DbClient,
+  actor: AdminSessionUser,
+  env: DropSyncEnv,
+  batchWeek: string,
+  locations: LocationRow[],
+  options?: { notes?: string }
+): Promise<DropSyncBatchSubmitResult> {
+  if (actor.role !== 'super_admin') {
+    throw new AppError(
+      'Permesso negato: solo il Super Admin può inviare ordini cumulativi a DropSync.',
+      403
+    );
+  }
+  const overview = await getBottegaAdminOverview(db, actor, {
+    batchWeek,
+    locationId: 'all',
+    locations,
+  });
+
+  const qtyBySku = new Map<string, number>();
+  const skippedItems: Array<{ item_name: string; reason: string }> = [];
+  for (const line of overview.batch_aggregate_lines) {
+    const sku = (line.supplier_sku || '').trim();
+    const qty = Number(line.total_to_order_qty || 0);
+    if (qty <= 0) continue;
+    if (!sku) {
+      skippedItems.push({ item_name: line.item_name, reason: 'SKU fornitore mancante' });
+      continue;
+    }
+    qtyBySku.set(sku, (qtyBySku.get(sku) || 0) + qty);
+  }
+
+  const orderItems = Array.from(qtyBySku.entries()).map(([sku, quantity]) => ({
+    sku,
+    quantity,
+  }));
+  if (orderItems.length === 0) {
+    throw new AppError(
+      `Nessun articolo DropSync con SKU valido da inviare nel lotto ${overview.selected_batch_week}.`,
+      400
+    );
+  }
+
+  const hubLoc = locations.find((l) => l.id === 'garbagnate');
+  const externalRef = `PO-BATCH-${overview.selected_batch_week}`;
+  const dropsyncOrder = await createDropSyncOrder(env, {
+    external_order_ref: externalRef,
+    customer_ref: "Pizz'Orto Multi-Point (Hub Garbagnate)",
+    delivery_warehouse_code: 'HUB-GARBAGNATE',
+    delivery_address: hubLoc?.address || 'Via Venezia 3, Garbagnate Milanese (MI)',
+    notes:
+      (options?.notes || '').trim() ||
+      `Ordine cumulativo settimanale Bottega Tipica · Lotto ${overview.selected_batch_week}`,
+    items: orderItems,
+  });
+
+  const now = nowIso();
+  // Registra in notification_deliveries gli ordini inclusi nel lotto per evitare doppi invii dal cron serale
+  const batchOrders = overview.orders.filter(
+    (o) =>
+      (o.payment_status === 'paid' || o.payment_status === 'partially_refunded') &&
+      o.status !== 'cancelled' &&
+      o.batch_week === overview.selected_batch_week &&
+      !o.dropsync_order_id
+  );
+  for (const ord of batchOrders) {
+    const already = await db.first<{ id: string }>(
+      `SELECT id FROM notification_deliveries
+       WHERE order_id = ? AND event_type = 'dropsync_order_dispatch' AND status = 'sent' LIMIT 1`,
+      [ord.id]
+    );
+    if (!already) {
+      await db.run(
+        `INSERT INTO notification_deliveries
+          (id, order_id, event_type, channel, provider, recipient, subject, body_preview, status, provider_message_id, error_message, created_at)
+         VALUES (?, ?, 'dropsync_order_dispatch', 'dropsync', 'dropsync', 'DropSync Engine', ?, ?, 'sent', ?, NULL, ?)`,
+        [
+          `ntf_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+          ord.id,
+          `${ord.order_code} (${externalRef})`,
+          `Incluso nel lotto cumulativo ${overview.selected_batch_week} inviato manualmente a DropSync.`,
+          dropsyncOrder.id,
+          now,
+        ]
+      );
+    }
+  }
+
+  return {
+    batch_week: overview.selected_batch_week,
+    external_order_ref: externalRef,
+    submitted_items_count: orderItems.length,
+    skipped_items: skippedItems,
+    dropsync_order: dropsyncOrder,
+  };
+}
+
+/**
+ * Trasmissione giornaliera idempotente verso DropSync (eseguita dal Cron alle 19:00 Europe/Rome):
+ * invia ogni ordine Bottega pagato (con righe weekly_batch) e ogni richiesta scorta Point
+ * non ancora trasmessi a DropSync. Usa `external_order_ref` univoco (codice ordine / PR-id)
+ * e registra l'esito in `notification_deliveries` per impedire qualsiasi invio duplicato.
+ */
+export async function dispatchPendingBottegaOrdersToDropSync(
+  db: DbClient,
+  env: DropSyncEnv,
+  locations: LocationRow[]
+): Promise<DropSyncDailyDispatchSummary> {
+  const cfg = getDropSyncConfig(env);
+  if (!cfg.configured) {
+    return {
+      configured: false,
+      dispatched_orders: 0,
+      dispatched_point_requests: 0,
+      skipped_already_sent: 0,
+      errors: ['DropSync API non configurato (DROPSYNC_API_URL / DROPSYNC_API_TOKEN).'],
+      details: [],
+    };
+  }
+
+  const hubLoc = locations.find((l) => l.id === 'garbagnate');
+  const hubAddress = hubLoc?.address || 'Via Venezia 3, Garbagnate Milanese (MI)';
+  const locMap = new Map(locations.map((l) => [l.id, l]));
+
+  const alreadySentRows = await db.all<{ order_id: string }>(
+    `SELECT order_id FROM notification_deliveries
+     WHERE event_type = 'dropsync_order_dispatch' AND status = 'sent' AND order_id IS NOT NULL`
+  );
+  const alreadySentIds = new Set(alreadySentRows.map((r) => r.order_id));
+
+  const paidOrders = await db.all<OrderRow>(
+    `SELECT * FROM orders
+     WHERE channel = ? AND payment_status IN ('paid', 'partially_refunded') AND status != 'cancelled'
+     ORDER BY created_at ASC LIMIT 200`,
+    [BOTTEGA_CHANNEL]
+  );
+
+  const summary: DropSyncDailyDispatchSummary = {
+    configured: true,
+    dispatched_orders: 0,
+    dispatched_point_requests: 0,
+    skipped_already_sent: 0,
+    errors: [],
+    details: [],
+  };
+
+  const resolveSku = async (menuItemId: string, variantId: string | null): Promise<string | null> => {
+    if (variantId) {
+      const vRow = await db.first<{ sku: string | null }>(
+        'SELECT sku FROM ds_variants WHERE menu_item_id = ? AND external_variant_id = ?',
+        [menuItemId, variantId]
+      );
+      if (vRow?.sku && vRow.sku.trim()) return vRow.sku.trim();
+    }
+    const mRow = await db.first<{ supplier_sku: string | null; external_id: string | null; source: string }>(
+      'SELECT supplier_sku, external_id, source FROM menu_items WHERE id = ?',
+      [menuItemId]
+    );
+    if (!mRow || mRow.source !== 'dropsync') return null;
+    const raw = (mRow.supplier_sku || mRow.external_id || '').trim();
+    return raw || null;
+  };
+
+  for (const ord of paidOrders) {
+    if (alreadySentIds.has(ord.id) || ord.dropsync_order_id) {
+      summary.skipped_already_sent++;
+      continue;
+    }
+
+    const batchLines = await db.all<OrderItemRow>(
+      `SELECT * FROM order_items
+       WHERE order_id = ? AND fulfillment_type = 'weekly_batch' AND COALESCE(logistics_status, 'pending') != 'cancelled'`,
+      [ord.id]
+    );
+    if (batchLines.length === 0) continue;
+
+    const qtyBySku = new Map<string, number>();
+    for (const line of batchLines) {
+      const sku = await resolveSku(line.menu_item_id, line.variant_id || null);
+      if (!sku) continue;
+      qtyBySku.set(sku, (qtyBySku.get(sku) || 0) + Number(line.quantity || 0));
+    }
+    const items = Array.from(qtyBySku.entries())
+      .filter(([, q]) => q > 0)
+      .map(([sku, quantity]) => ({ sku, quantity }));
+    if (items.length === 0) continue;
+
+    const pointName = locMap.get(ord.location_id as LocationId)?.short_name || ord.location_id;
+    const externalRef = ord.order_code;
+    const now = nowIso();
+    try {
+      const dsOrder = await createDropSyncOrder(env, {
+        external_order_ref: externalRef,
+        customer_ref: `${ord.customer_name} · Point ${pointName}`,
+        delivery_warehouse_code: 'HUB-GARBAGNATE',
+        delivery_address: hubAddress,
+        notes: `Ordine cliente ${ord.order_code} (${ord.fulfillment_method === 'home_delivery' ? 'Domicilio da Garbagnate' : `Ritiro ${pointName}`}) · Lotto ${ord.batch_week || ''}`,
+        items,
+      });
+      await db.run(
+        `INSERT INTO notification_deliveries
+          (id, order_id, event_type, channel, provider, recipient, subject, body_preview, status, provider_message_id, error_message, created_at)
+         VALUES (?, ?, 'dropsync_order_dispatch', 'dropsync', 'dropsync', 'DropSync Engine', ?, ?, 'sent', ?, NULL, ?)`,
+        [
+          `ntf_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+          ord.id,
+          externalRef,
+          `Ordine ${externalRef} trasmesso automaticamente a DropSync (${items.length} SKU).`,
+          dsOrder.id,
+          now,
+        ]
+      );
+      alreadySentIds.add(ord.id);
+      summary.dispatched_orders++;
+      summary.details.push({
+        ref: externalRef,
+        type: 'order',
+        dropsync_order_id: dsOrder.id,
+        items_count: items.length,
+        status: 'sent',
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      // Se DropSync segnala external_order_ref già presente, lo marchiamo come già inviato (idempotenza)
+      const isDuplicate = /already|duplicate|esiste|order_rejected/i.test(msg) && /external_order_ref|ref/i.test(msg);
+      if (isDuplicate) {
+        await db.run(
+          `INSERT INTO notification_deliveries
+            (id, order_id, event_type, channel, provider, recipient, subject, body_preview, status, provider_message_id, error_message, created_at)
+           VALUES (?, ?, 'dropsync_order_dispatch', 'dropsync', 'dropsync', 'DropSync Engine', ?, ?, 'sent', NULL, NULL, ?)`,
+          [
+            `ntf_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+            ord.id,
+            externalRef,
+            `Ordine ${externalRef} già presente su DropSync (idempotente).`,
+            now,
+          ]
+        );
+        summary.skipped_already_sent++;
+      } else {
+        await db.run(
+          `INSERT INTO notification_deliveries
+            (id, order_id, event_type, channel, provider, recipient, subject, body_preview, status, provider_message_id, error_message, created_at)
+           VALUES (?, ?, 'dropsync_order_dispatch', 'dropsync', 'dropsync', 'DropSync Engine', ?, ?, 'failed', NULL, ?, ?)`,
+          [
+            `ntf_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+            ord.id,
+            externalRef,
+            `Errore invio ordine ${externalRef} a DropSync.`,
+            msg.slice(0, 400),
+            now,
+          ]
+        );
+        summary.errors.push(`${externalRef}: ${msg}`);
+        summary.details.push({
+          ref: externalRef,
+          type: 'order',
+          dropsync_order_id: null,
+          items_count: items.length,
+          status: 'failed',
+          error: msg,
+        });
+      }
+    }
+  }
+
+  // Anche le richieste scorta Point non ancora trasmesse a DropSync
+  const pendingPointReqs = await db.all<BottegaPointRequestRow>(
+    `SELECT * FROM ds_point_requests WHERE logistics_status = 'requested' ORDER BY created_at ASC LIMIT 200`
+  );
+  for (const pr of pendingPointReqs) {
+    if (alreadySentIds.has(pr.id)) {
+      summary.skipped_already_sent++;
+      continue;
+    }
+    const sku = await resolveSku(pr.menu_item_id, pr.variant_id || null);
+    if (!sku || pr.quantity <= 0) continue;
+
+    const pointName = locMap.get(pr.location_id as LocationId)?.short_name || pr.location_id;
+    const externalRef = `PR-${pr.id}`;
+    const now = nowIso();
+    try {
+      const dsOrder = await createDropSyncOrder(env, {
+        external_order_ref: externalRef,
+        customer_ref: `Scorta Point ${pointName}`,
+        delivery_warehouse_code: 'HUB-GARBAGNATE',
+        delivery_address: hubAddress,
+        notes: `Richiesta scorta Point ${pointName} · Lotto ${pr.batch_week}${pr.note ? ` · ${pr.note}` : ''}`,
+        items: [{ sku, quantity: pr.quantity }],
+      });
+      await db.run(
+        `INSERT INTO notification_deliveries
+          (id, order_id, event_type, channel, provider, recipient, subject, body_preview, status, provider_message_id, error_message, created_at)
+         VALUES (?, ?, 'dropsync_order_dispatch', 'dropsync', 'dropsync', 'DropSync Engine', ?, ?, 'sent', ?, NULL, ?)`,
+        [
+          `ntf_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+          pr.id,
+          externalRef,
+          `Richiesta scorta Point ${pointName} (${pr.quantity}x ${sku}) trasmessa a DropSync.`,
+          dsOrder.id,
+          now,
+        ]
+      );
+      alreadySentIds.add(pr.id);
+      summary.dispatched_point_requests++;
+      summary.details.push({
+        ref: externalRef,
+        type: 'point_request',
+        dropsync_order_id: dsOrder.id,
+        items_count: 1,
+        status: 'sent',
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      summary.errors.push(`${externalRef}: ${msg}`);
+      summary.details.push({
+        ref: externalRef,
+        type: 'point_request',
+        dropsync_order_id: null,
+        items_count: 1,
+        status: 'failed',
+        error: msg,
+      });
+    }
+  }
+
+  return summary;
+}
+
+/**
+ * Genera la sezione Bottega Tipica da includere nell'email giornaliera consolidata delle 19:00
+ * (ordini Bottega pagati oggi, eventuali ordini in attesa di pagamento, riepilogo lotto DropSync
+ * e stato trasmissione automatica verso DropSync).
+ */
+export async function buildBottegaDailyEmailSection(
+  db: DbClient,
+  romeDateStr: string,
+  locations: LocationRow[],
+  dropSyncSummary?: DropSyncDailyDispatchSummary
+): Promise<BottegaDailyEmailDigest> {
+  const settings = await getBottegaSettings(db);
+  const locMap = new Map(locations.map((l) => [l.id, l]));
+
+  const bottegaOrders = await db.all<OrderRow>(
+    `SELECT * FROM orders
+     WHERE channel = ? AND status != 'cancelled'
+     ORDER BY created_at DESC LIMIT 200`,
+    [BOTTEGA_CHANNEL]
+  );
+
+  const isSameRomeDay = (iso: string | null | undefined): boolean => {
+    if (!iso) return false;
+    try {
+      const fmt = new Intl.DateTimeFormat('en-CA', {
+        timeZone: 'Europe/Rome',
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+      });
+      return fmt.format(new Date(iso)) === romeDateStr;
+    } catch {
+      return iso.startsWith(romeDateStr);
+    }
+  };
+
+  const paidToday = bottegaOrders.filter(
+    (o) =>
+      (o.payment_status === 'paid' || o.payment_status === 'partially_refunded') &&
+      (isSameRomeDay(o.paid_at) || isSameRomeDay(o.created_at))
+  );
+  const unpaidPending = bottegaOrders.filter(
+    (o) =>
+      o.payment_status !== 'paid' &&
+      o.payment_status !== 'partially_refunded' &&
+      o.payment_status !== 'refunded'
+  );
+
+  const relevantIds = Array.from(new Set([...paidToday.map((o) => o.id), ...unpaidPending.map((o) => o.id)]));
+  const itemsByOrder = new Map<string, OrderItemRow[]>();
+  for (let i = 0; i < relevantIds.length; i += 35) {
+    const chunk = relevantIds.slice(i, i + 35);
+    const ph = chunk.map(() => '?').join(', ');
+    const rows = await db.all<OrderItemRow>(
+      `SELECT * FROM order_items WHERE order_id IN (${ph})`,
+      chunk
+    );
+    for (const r of rows) {
+      const arr = itemsByOrder.get(r.order_id) ?? [];
+      arr.push(r);
+      itemsByOrder.set(r.order_id, arr);
+    }
+  }
+
+  const systemActor: AdminSessionUser = {
+    id: 'system_daily_digest',
+    name: 'Consuntivo 19:00',
+    role: 'super_admin',
+    location_id: null,
+  };
+  const overview = await getBottegaAdminOverview(db, systemActor, {
+    batchWeek: settings.next_batch_week,
+    locationId: 'all',
+    locations,
+  });
+
+  const batchTotalQty = overview.batch_aggregate_lines.reduce(
+    (s, l) => s + Number(l.total_to_order_qty || 0),
+    0
+  );
+
+  const lines: string[] = [
+    '============================================================',
+    `BOTTEGA TIPICA — RIEPILOGO GIORNALIERO (${romeDateStr})`,
+    '============================================================',
+    '',
+  ];
+
+  if (paidToday.length === 0) {
+    lines.push('Nessun nuovo ordine Bottega Tipica pagato/confermato nella giornata di oggi.');
+  } else {
+    lines.push(`ORDINI BOTTEGA CONFERMATI / PAGATI OGGI (${paidToday.length}):`);
+    for (const ord of paidToday) {
+      const pointName = locMap.get(ord.location_id as LocationId)?.short_name || ord.location_id;
+      const mode =
+        ord.fulfillment_method === 'home_delivery'
+          ? `Domicilio da Garbagnate (${ord.delivery_address || 'indirizzo in scheda'})`
+          : `Ritiro Point ${pointName}`;
+      const payLabel = ord.payment_provider === 'in_store' ? 'Pagato in negozio' : 'Pagato online';
+      lines.push(
+        `- ${ord.order_code} · ${ord.customer_name} · ${mode} · ${payLabel} (${Number(ord.total_amount).toFixed(2)} €)`
+      );
+      for (const it of itemsByOrder.get(ord.id) ?? []) {
+        const tag = it.fulfillment_type === 'local_stock' ? 'Pronta consegna' : `Lotto ${it.batch_week || settings.next_batch_week}`;
+        lines.push(
+          `    • ${it.quantity}× ${it.item_name}${it.variant_label ? ` (${it.variant_label})` : ''} [${tag}]`
+        );
+      }
+    }
+  }
+
+  if (unpaidPending.length > 0) {
+    lines.push('');
+    lines.push(`ORDINI BOTTEGA IN ATTESA DI PAGAMENTO (${unpaidPending.length}):`);
+    for (const ord of unpaidPending) {
+      const pointName = locMap.get(ord.location_id as LocationId)?.short_name || ord.location_id;
+      lines.push(
+        `- ${ord.order_code} · ${ord.customer_name} · Point ${pointName} · ${Number(ord.total_amount).toFixed(2)} € (da confermare in cassa o online)`
+      );
+    }
+  }
+
+  lines.push('');
+  lines.push(
+    `LOTTO SETTIMANALE DROPSYNC CORRENTE (${overview.selected_batch_week} · chiusura ${settings.cutoff_label}):`
+  );
+  if (overview.batch_aggregate_lines.length === 0) {
+    lines.push('- Nessun articolo da ordinare ai fornitori nel lotto corrente.');
+  } else {
+    lines.push(
+      `- ${overview.batch_aggregate_lines.length} referenze aggregate (${batchTotalQty} pezzi totali da ordinare):`
+    );
+    for (const l of overview.batch_aggregate_lines) {
+      lines.push(
+        `    • ${l.total_to_order_qty}× ${l.item_name}${l.variant_title ? ` (${l.variant_title})` : ''} [SKU: ${l.supplier_sku || '—'} · Clienti: ${l.customer_qty}, Scorta Point: ${l.point_stock_qty}]`
+      );
+    }
+  }
+
+  if (dropSyncSummary) {
+    lines.push('');
+    lines.push('TRASMISSIONE AUTOMATICA VERSO DROPSYNC:');
+    if (!dropSyncSummary.configured) {
+      lines.push('- DropSync API non configurato sul Worker.');
+    } else if (
+      dropSyncSummary.dispatched_orders === 0 &&
+      dropSyncSummary.dispatched_point_requests === 0 &&
+      dropSyncSummary.errors.length === 0
+    ) {
+      lines.push(
+        `- Nessun nuovo ordine Bottega pendente da trasmettere a DropSync oggi (${dropSyncSummary.skipped_already_sent} già trasmessi in precedenza).`
+      );
+    } else {
+      lines.push(
+        `- Trasmessi a DropSync oggi: ${dropSyncSummary.dispatched_orders} ordini clienti, ${dropSyncSummary.dispatched_point_requests} richieste scorta Point.`
+      );
+      for (const d of dropSyncSummary.details) {
+        lines.push(
+          d.status === 'sent'
+            ? `    • OK ${d.ref} -> DropSync ID ${d.dropsync_order_id} (${d.items_count} SKU)`
+            : `    • ERRORE ${d.ref}: ${d.error}`
+        );
+      }
+    }
+  }
+
+  return {
+    paid_today_count: paidToday.length,
+    unpaid_pending_count: unpaidPending.length,
+    batch_week: overview.selected_batch_week,
+    batch_items_count: batchTotalQty,
+    section_text: lines.join('\n'),
+  };
+}
+
+export async function listDropSyncOrdersForAdmin(
+  actor: AdminSessionUser,
+  env: DropSyncEnv
+): Promise<DropSyncOrderResponse[]> {
+  if (actor.role !== 'super_admin') {
+    throw new AppError(
+      'Permesso negato: consultazione ordini DropSync riservata al Super Admin.',
+      403
+    );
+  }
+  return listDropSyncOrders(env);
 }

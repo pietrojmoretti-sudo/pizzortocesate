@@ -37,6 +37,7 @@ interface OrdersLookupViewProps {
 
 const PROVIDER_LABELS: Record<PaymentProvider, string> = {
   stripe: 'Carta / Apple Pay (Stripe)',
+  dropsync_stripe: 'Carta / Apple Pay / Google Pay (Stripe)',
   revolut: 'Revolut Business',
   satispay: 'Satispay',
   demo: 'Checkout Demo (Locale)',
@@ -97,6 +98,9 @@ export const OrdersLookupView: React.FC<OrdersLookupViewProps> = ({
   const [authLoading, setAuthLoading] = useState(false);
 
   const activeProviders = paymentCapabilities?.active_providers ?? [];
+  const bottegaProviders: PaymentProvider[] = paymentCapabilities?.dropsync_stripe
+    ? ['dropsync_stripe', ...activeProviders.filter((p) => p !== 'dropsync_stripe')]
+    : activeProviders;
 
   useEffect(() => {
     if (!initialOrderCode || !initialOrderCode.trim()) return;
@@ -148,12 +152,12 @@ export const OrdersLookupView: React.FC<OrdersLookupViewProps> = ({
     }
   };
 
-  const handleRetryOnline = async (order: OrderRow) => {
-    if (activeProviders.length === 0) return;
+  const handleRetryOnline = async (order: OrderRow, orderProviders: PaymentProvider[]) => {
+    if (orderProviders.length === 0) return;
     const chosen =
-      selectedProvidersByOrder[order.id] && activeProviders.includes(selectedProvidersByOrder[order.id])
+      selectedProvidersByOrder[order.id] && orderProviders.includes(selectedProvidersByOrder[order.id])
         ? selectedProvidersByOrder[order.id]
-        : activeProviders[0];
+        : orderProviders[0];
     setActionError(null);
     setActionSuccess(null);
     setActionBusyOrderId(order.id);
@@ -230,10 +234,11 @@ export const OrdersLookupView: React.FC<OrdersLookupViewProps> = ({
     const isAwaitingOnline =
       order.status !== 'cancelled' &&
       (order.payment_status === 'awaiting_payment' || order.payment_status === 'pending_phase2');
+    const orderProviders = isBottega ? bottegaProviders : activeProviders;
     const selectedProvider =
-      selectedProvidersByOrder[order.id] && activeProviders.includes(selectedProvidersByOrder[order.id])
+      selectedProvidersByOrder[order.id] && orderProviders.includes(selectedProvidersByOrder[order.id])
         ? selectedProvidersByOrder[order.id]
-        : activeProviders[0];
+        : orderProviders[0];
     const isBusy = actionBusyOrderId === order.id;
 
     return (
@@ -302,13 +307,21 @@ export const OrdersLookupView: React.FC<OrdersLookupViewProps> = ({
               className={`block text-[11px] font-medium ${
                 order.payment_status === 'paid'
                   ? 'text-emerald-700'
+                  : order.payment_status === 'partially_refunded'
+                  ? 'text-amber-700'
+                  : order.payment_status === 'refunded'
+                  ? 'text-[#525866]'
                   : isAwaitingOnline
                   ? 'text-amber-700'
                   : 'text-[#525866]'
               }`}
             >
               {order.payment_status === 'paid'
-                ? `Pagato online (${order.payment_provider || 'online'})`
+                ? `Pagato online (${PROVIDER_LABELS[order.payment_provider as PaymentProvider] || order.payment_provider || 'online'})`
+                : order.payment_status === 'partially_refunded'
+                ? `Rimborsato parzialmente (${formatEuro((order.refunded_amount_cents ?? 0) / 100)})`
+                : order.payment_status === 'refunded'
+                ? 'Rimborsato'
                 : isAwaitingOnline
                 ? 'In attesa di pagamento online'
                 : 'Pagamento al ritiro'}
@@ -374,7 +387,7 @@ export const OrdersLookupView: React.FC<OrdersLookupViewProps> = ({
                 </span>
               </div>
               <div className="flex flex-wrap items-center gap-2">
-                {activeProviders.length > 0 && (
+                {orderProviders.length > 0 && (
                   <>
                     <select
                       value={selectedProvider}
@@ -386,7 +399,7 @@ export const OrdersLookupView: React.FC<OrdersLookupViewProps> = ({
                       }
                       className="rounded-lg border border-amber-200 bg-white px-2.5 py-1.5 text-xs text-[#141619]"
                     >
-                      {activeProviders.map((p) => (
+                      {orderProviders.map((p) => (
                         <option key={p} value={p}>
                           {PROVIDER_LABELS[p]}
                         </option>
@@ -395,7 +408,7 @@ export const OrdersLookupView: React.FC<OrdersLookupViewProps> = ({
                     <button
                       type="button"
                       disabled={isBusy}
-                      onClick={() => handleRetryOnline(order)}
+                      onClick={() => handleRetryOnline(order, orderProviders)}
                       className="inline-flex items-center gap-1.5 rounded-lg bg-[#991B1B] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#7F1D1D] disabled:opacity-50"
                     >
                       <ExternalLink className="h-3.5 w-3.5" />
